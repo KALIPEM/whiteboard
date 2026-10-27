@@ -255,21 +255,30 @@ export default function Whiteboard() {
   const [showCollabPanel, setShowCollabPanel] = useState<boolean>(false);
   const [copiedType, setCopiedType] = useState<'link' | 'code' | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [syncStatus, setSyncStatus] = useState<'connected' | 'reconnecting'>('connected');
 
   const unsubscribesRef = useRef<Array<() => void>>([]);
   const roomCodeRef = useRef<string | null>(null);
+  const isHostRef = useRef<boolean>(false);
   const lastEmitTimeRef = useRef<number>(0);
   const lastCursorEmitRef = useRef<number>(0);
+  const lastCursorPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const lastClearedAtRef = useRef<number>(0);
   const lastPingIdRef = useRef<string>('');
   const prevCanWriteRef = useRef<boolean | null>(null);
   const prevGlobalLockRef = useRef<boolean | null>(null);
   const activeDrawingIdRef = useRef<string | null>(null);
   const toastTimerRef = useRef<any>(null);
+  const reconnectTimeoutRef = useRef<any>(null);
+  const reconnectAttemptRef = useRef<number>(0);
 
   useEffect(() => {
     roomCodeRef.current = roomCode;
   }, [roomCode]);
+
+  useEffect(() => {
+    isHostRef.current = isHost;
+  }, [isHost]);
 
   // Effective write permission: true when offline/local, or when Host, or when Guest has canWrite and global guest lock is off
   const effectiveCanWrite = !roomCode || isHost || (canWrite && !allGuestsLocked);
@@ -422,7 +431,6 @@ export default function Whiteboard() {
       if (!item?.id || !/^[a-zA-Z0-9_-]{1,128}$/.test(item.id)) return;
       const payload = JSON.stringify(item);
       if (payload.length < 2 || payload.length > 900000) return;
-      const path = `rooms/${activeRoom}/elements/${item.id}`;
       try {
         await setDoc(doc(db, 'rooms', activeRoom, 'elements', item.id), {
           id: item.id,
@@ -432,7 +440,7 @@ export default function Whiteboard() {
           updatedAt: Date.now(),
         });
       } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, path);
+        console.warn(`[Sync] Element write warning for ${item.id}:`, err);
       }
     },
     [userId]
@@ -443,13 +451,12 @@ export default function Whiteboard() {
     (op: any, throttle = false) => {
       const activeRoom = roomCodeRef.current;
       if (!activeRoom || !effectiveCanWrite || !op) return;
-
       if (throttle) {
         const now = Date.now();
-        if (now - lastEmitTimeRef.current < 45) return;
+        // 450ms throttle prevents overwhelming Firestore writes during continuous dragging/drawing
+        if (now - lastEmitTimeRef.current < 450) return;
         lastEmitTimeRef.current = now;
       }
-
       if (op.type === 'upsert-line' && op.item) {
         void writeElementToFirestore(activeRoom, 'line', op.item);
       } else if (op.type === 'upsert-shape' && op.item) {
@@ -459,19 +466,16 @@ export default function Whiteboard() {
       } else if (op.type === 'upsert-media' && op.item) {
         void writeElementToFirestore(activeRoom, 'media', op.item);
       } else if (op.type === 'delete-item' && op.id) {
-        const path = `rooms/${activeRoom}/elements/${op.id}`;
         deleteDoc(doc(db, 'rooms', activeRoom, 'elements', op.id)).catch((err) =>
-          handleFirestoreError(err, OperationType.DELETE, path)
+          console.warn(`[Sync] Delete element warning for ${op.id}:`, err)
         );
       } else if (op.type === 'clear-board') {
-        const roomPath = `rooms/${activeRoom}`;
         const clearedTs = Date.now();
         lastClearedAtRef.current = clearedTs;
         updateDoc(doc(db, 'rooms', activeRoom), {
           clearedAt: clearedTs,
           updatedAt: clearedTs,
-        }).catch((err) => handleFirestoreError(err, OperationType.UPDATE, roomPath));
-
+        }).catch((err) => console.warn('[Sync] Clear board warning:', err));
         getDocs(collection(db, 'rooms', activeRoom, 'elements'))
           .then((snap) => {
             snap.docs.forEach((d) => {
@@ -480,20 +484,23 @@ export default function Whiteboard() {
           })
           .catch(() => {});
       } else if (op.type === 'page-resize') {
-        const roomPath = `rooms/${activeRoom}`;
         const safeCols = Math.min(20, Math.max(1, Number(op.pageCols) || 1));
         const safeRows = Math.min(20, Math.max(1, Number(op.pageRows) || 1));
         updateDoc(doc(db, 'rooms', activeRoom), {
           pageCols: safeCols,
           pageRows: safeRows,
           updatedAt: Date.now(),
-        }).catch((err) => handleFirestoreError(err, OperationType.UPDATE, roomPath));
+        }).catch((err) => console.warn('[Sync] Page resize warning:', err));
       }
     },
     [effectiveCanWrite, writeElementToFirestore]
   );
 
   const cleanupListeners = useCallback(() => {
+    if (reconnectTimeoutRef.current) {
+      clearTimeout(reconnectTimeoutRef.current);
+      reconnectTimeoutRef.current = null;
+    }
     unsubscribesRef.current.forEach((unsub) => {
       try {
         unsub();
@@ -524,6 +531,8 @@ export default function Whiteboard() {
       setParticipants([]);
       setRemoteCursors({});
       setShowCollabPanel(false);
+      setSyncStatus('connected');
+      reconnectAttemptRef.current = 0;
       prevCanWriteRef.current = null;
       prevGlobalLockRef.current = null;
 
@@ -538,16 +547,43 @@ export default function Whiteboard() {
     [cleanupListeners, showToast, userId]
   );
 
-  // Attach Firestore real-time listeners for Room, Participants, and Board Elements
+  // Attach Firestore real-time listeners for Room, Participants, and Board Elements with auto-reconnection
   const subscribeToRoom = useCallback(
     (targetCode: string, initialIsHost: boolean) => {
       cleanupListeners();
+
+      const handleSyncIssue = (source: string, err: any) => {
+        console.warn(`[Sync] Real-time stream issue on ${source}:`, err);
+        // If host kicked the participant or room was deleted, let normal flow handle it
+        if (err?.code === 'permission-denied') {
+          return;
+        }
+        setSyncStatus('reconnecting');
+        if (!reconnectTimeoutRef.current && roomCodeRef.current === targetCode) {
+          const attempt = reconnectAttemptRef.current;
+          const backoff = Math.min(2000 * Math.pow(1.5, attempt), 10000);
+          reconnectAttemptRef.current = attempt + 1;
+          reconnectTimeoutRef.current = setTimeout(() => {
+            reconnectTimeoutRef.current = null;
+            if (roomCodeRef.current === targetCode) {
+              console.log(`[Sync] Re-establishing real-time sync for room ${targetCode}...`);
+              subscribeToRoom(targetCode, isHostRef.current);
+            }
+          }, backoff);
+        }
+      };
+
+      const markConnected = () => {
+        setSyncStatus('connected');
+        reconnectAttemptRef.current = 0;
+      };
 
       // 1. Listen to Room document metadata (global guest lock, page size, clear timestamp, pings)
       const roomDocRef = doc(db, 'rooms', targetCode);
       const unsubRoom = onSnapshot(
         roomDocRef,
         (snap) => {
+          markConnected();
           if (!snap.exists()) return;
           const data = snap.data();
 
@@ -591,7 +627,7 @@ export default function Whiteboard() {
             ]);
           }
         },
-        (err) => handleFirestoreError(err, OperationType.GET, `rooms/${targetCode}`)
+        (err) => handleSyncIssue(`rooms/${targetCode}`, err)
       );
 
       // 2. Listen to Participants subcollection (permissions, kicks, active user list, live cursors)
@@ -599,15 +635,14 @@ export default function Whiteboard() {
       const unsubParts = onSnapshot(
         partsColRef,
         (snap) => {
+          markConnected();
           const allDocs = snap.docs.map((d) => d.data());
           const myDoc = allDocs.find((p) => p.userId === userId);
-
           if (myDoc?.kicked) {
             showToast('You were removed from the session by the host.');
             leaveSession(false);
             return;
           }
-
           if (myDoc) {
             const myCanWrite = Boolean(myDoc.isHost || myDoc.canWrite);
             if (
@@ -628,7 +663,6 @@ export default function Whiteboard() {
 
           // Filter out kicked participants
           const activeList = allDocs.filter((p) => !p.kicked);
-
           setAllGuestsLocked((currentGlobalLock) => {
             const formatted: ParticipantInfo[] = activeList
               .map((p) => ({
@@ -656,11 +690,10 @@ export default function Whiteboard() {
               }
             }
             setRemoteCursors(nextCursors);
-
             return currentGlobalLock;
           });
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, `rooms/${targetCode}/participants`)
+        (err) => handleSyncIssue(`rooms/${targetCode}/participants`, err)
       );
 
       // 3. Listen to Board Elements subcollection (strokes, shapes, text, media)
@@ -668,10 +701,10 @@ export default function Whiteboard() {
       const unsubElements = onSnapshot(
         elementsColRef,
         (snap) => {
+          markConnected();
           snap.docChanges().forEach((change) => {
             const data = change.doc.data();
             const elId = data.id || change.doc.id;
-
             if (change.type === 'removed') {
               setLines((prev) => prev.filter((l) => l.id !== elId));
               setShapes((prev) => prev.filter((s) => s.id !== elId));
@@ -729,7 +762,7 @@ export default function Whiteboard() {
             }
           });
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, `rooms/${targetCode}/elements`)
+        (err) => handleSyncIssue(`rooms/${targetCode}/elements`, err)
       );
 
       unsubscribesRef.current = [unsubRoom, unsubParts, unsubElements];
@@ -1018,10 +1051,62 @@ export default function Whiteboard() {
       setJoinCodeInput(urlRoom);
       setPendingUrlRoom(urlRoom);
     }
+  }, []);
+
+  // Ensure listeners are cleaned up when Whiteboard unmounts
+  useEffect(() => {
     return () => {
       cleanupListeners();
     };
   }, [cleanupListeners]);
+
+  // Periodic heartbeat (every 15s) to maintain Firestore presence and active session health
+  useEffect(() => {
+    if (!roomCode) return;
+    const interval = setInterval(() => {
+      const activeRoom = roomCodeRef.current;
+      if (!activeRoom) return;
+      updateDoc(doc(db, 'rooms', activeRoom, 'participants', userId), {
+        lastSeen: Date.now(),
+      }).catch((err) => {
+        console.warn('[Sync Heartbeat] Presence touch warning:', err);
+      });
+    }, 15000);
+    return () => clearInterval(interval);
+  }, [roomCode, userId]);
+
+  // Reconnect or refresh subscriptions when network recovers or when user returns to active tab
+  useEffect(() => {
+    const handleOnline = () => {
+      const activeRoom = roomCodeRef.current;
+      if (activeRoom) {
+        console.log('[Sync] Network connection restored; refreshing real-time subscriptions...');
+        subscribeToRoom(activeRoom, isHostRef.current);
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        const activeRoom = roomCodeRef.current;
+        if (activeRoom) {
+          updateDoc(doc(db, 'rooms', activeRoom, 'participants', userId), {
+            lastSeen: Date.now(),
+          }).catch(() => {});
+          if (syncStatus === 'reconnecting' || unsubscribesRef.current.length === 0) {
+            console.log('[Sync] Tab visible again; verifying real-time sync active...');
+            subscribeToRoom(activeRoom, isHostRef.current);
+          }
+        }
+      }
+    };
+
+    window.addEventListener('online', handleOnline);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [subscribeToRoom, syncStatus, userId]);
 
   useEffect(() => {
     const handleResize = () => {
@@ -1670,6 +1755,15 @@ export default function Whiteboard() {
     }
   };
 
+  const handleMouseLeave = () => {
+    const activeRoom = roomCodeRef.current;
+    if (activeRoom) {
+      updateDoc(doc(db, 'rooms', activeRoom, 'participants', userId), {
+        cursorActive: false,
+      }).catch(() => {});
+    }
+  };
+
   const handleMouseMove = (e: any) => {
     const stage = e.target.getStage();
     if (!stage) return;
@@ -1678,11 +1772,16 @@ export default function Whiteboard() {
     if (!pos) return;
 
     // Broadcast live cursor position to room participants via Firestore
+    // Throttled to at least 1000ms with >= 15px movement or 3000ms heartbeat to strictly respect Firestore limits
     const activeRoom = roomCodeRef.current;
     if (activeRoom) {
       const now = Date.now();
-      if (now - lastCursorEmitRef.current > 110) {
+      const dx = pos.x - lastCursorPosRef.current.x;
+      const dy = pos.y - lastCursorPosRef.current.y;
+      const dist = Math.hypot(dx, dy);
+      if ((now - lastCursorEmitRef.current >= 1000 && dist >= 15) || now - lastCursorEmitRef.current >= 3000) {
         lastCursorEmitRef.current = now;
+        lastCursorPosRef.current = { x: pos.x, y: pos.y };
         updateDoc(doc(db, 'rooms', activeRoom, 'participants', userId), {
           cursorX: Math.round(pos.x),
           cursorY: Math.round(pos.y),
@@ -2769,18 +2868,27 @@ export default function Whiteboard() {
             onClick={() => setShowCollabPanel((prev) => !prev)}
             className={`p-1.5 rounded-lg flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 ${
               roomCode
-                ? 'bg-blue-600 text-white hover:bg-blue-700'
+                ? syncStatus === 'reconnecting'
+                  ? 'bg-amber-600 text-white hover:bg-amber-700'
+                  : 'bg-blue-600 text-white hover:bg-blue-700'
                 : showCollabPanel
                 ? 'bg-blue-100 text-blue-600'
                 : 'hover:bg-gray-100 text-gray-600'
             }`}
-            title={roomCode ? `Live Session (${roomCode}) — Manage Permissions` : 'Host or Join Live Board'}
+            title={
+              roomCode
+                ? `Live Session (${roomCode}) — ${syncStatus === 'reconnecting' ? 'Reconnecting...' : 'Connected'}`
+                : 'Host or Join Live Board'
+            }
           >
             <Users size={18} />
             {roomCode && (
               <span className="text-xs font-mono tabular-nums font-semibold pr-0.5">
                 {participants.length}
               </span>
+            )}
+            {roomCode && syncStatus === 'reconnecting' && (
+              <span className="w-1.5 h-1.5 rounded-full bg-white animate-ping" />
             )}
           </button>
         </div>
@@ -2899,15 +3007,47 @@ export default function Whiteboard() {
             </div>
           ) : (
             <div className="pt-3 space-y-3">
-              {/* Room Code & Share Actions */}
+              {/* Room Code, Live Sync Status & Share Actions */}
               <div className="flex items-center justify-between bg-slate-50 px-3 py-2 rounded-lg border border-slate-200">
                 <div>
-                  <div className="text-[11px] text-slate-500">Room Code</div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[11px] text-slate-500">Room Code</span>
+                    <span
+                      className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded text-[10px] font-medium ${
+                        syncStatus === 'connected'
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-amber-100 text-amber-800 animate-pulse'
+                      }`}
+                      title={
+                        syncStatus === 'connected'
+                          ? 'Real-time sync active'
+                          : 'Re-establishing live real-time connection...'
+                      }
+                    >
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          syncStatus === 'connected' ? 'bg-emerald-500' : 'bg-amber-500'
+                        }`}
+                      />
+                      {syncStatus === 'connected' ? 'Live' : 'Reconnecting...'}
+                    </span>
+                  </div>
                   <div className="text-sm font-mono tabular-nums font-semibold tracking-wider text-slate-900">
                     {roomCode}
                   </div>
                 </div>
                 <div className="flex items-center gap-1.5">
+                  {syncStatus === 'reconnecting' && (
+                    <button
+                      onClick={() => {
+                        if (roomCode) subscribeToRoom(roomCode, isHostRef.current);
+                      }}
+                      className="px-2 py-1 text-[11px] font-medium bg-amber-600 hover:bg-amber-700 text-white rounded-md transition-colors"
+                      title="Force reconnect live sync"
+                    >
+                      Retry
+                    </button>
+                  )}
                   <button
                     onClick={() => copyShareInfo('code')}
                     className="px-2.5 py-1.5 text-xs font-medium bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 rounded-md flex items-center gap-1 transition-colors whitespace-nowrap shrink-0"
@@ -3247,6 +3387,7 @@ export default function Whiteboard() {
           onPointerDown={handleMouseDown}
           onPointerMove={handleMouseMove}
           onPointerUp={handleMouseUp}
+          onPointerLeave={handleMouseLeave}
           ref={stageRef}
         >
           {/* Layer 1: Static Bounded Page Background & Section Dividers */}
