@@ -1,17 +1,27 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import {
   Stage,
   Layer,
   Line,
-  Text as KonvaText,
   Rect,
   Circle as KonvaCircle,
   Ellipse as KonvaEllipse,
-  Image as KonvaImage,
   Transformer,
-  Arrow,
-  Group,
 } from 'react-konva';
+import {
+  LineData,
+  TextData,
+  ShapeData,
+  MediaData,
+  SerializedMediaData,
+  RemoteCursorData,
+  MemoLineItem,
+  MemoShapeItem,
+  MemoTextItem,
+  MemoMediaItem,
+  RemoteCursorsLayer,
+  getPolygonPoints,
+} from './CanvasItems';
 import { v4 as uuidv4 } from 'uuid';
 import * as pdfjsLib from 'pdfjs-dist';
 // @ts-ignore
@@ -65,74 +75,6 @@ import {
   Edit3,
   Eye,
 } from 'lucide-react';
-
-interface LineData {
-  id: string;
-  tool: ToolType;
-  x?: number;
-  y?: number;
-  points: number[];
-  color: string;
-  strokeWidth: number;
-  timestamp: number;
-  isLocked?: boolean;
-}
-
-interface TextData {
-  id: string;
-  x: number;
-  y: number;
-  text: string;
-  color: string;
-  fontSize: number;
-  timestamp: number;
-  isLocked?: boolean;
-}
-
-interface ShapeData {
-  id: string;
-  type: 'line' | 'circle' | 'rectangle' | 'ellipse' | 'area_eraser';
-  x: number;
-  y: number;
-  width?: number;
-  height?: number;
-  points?: number[];
-  sides?: number;
-  isRegular?: boolean;
-  color: string;
-  strokeWidth: number;
-  timestamp: number;
-  isLocked?: boolean;
-}
-
-interface MediaData {
-  id: string;
-  mediaType: 'image' | 'pdf' | 'video';
-  element: HTMLImageElement | HTMLVideoElement;
-  src?: string;
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-  timestamp: number;
-  isPermanent?: boolean;
-  isLocked?: boolean;
-  isPlaying?: boolean;
-  isMuted?: boolean;
-}
-
-interface SerializedMediaData {
-  id: string;
-  mediaType: 'image' | 'pdf' | 'video';
-  src: string;
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-  timestamp: number;
-  isPermanent?: boolean;
-  isLocked?: boolean;
-}
 
 interface ParticipantInfo {
   userId: string;
@@ -213,6 +155,7 @@ export default function Whiteboard() {
   const [tool, setTool] = useState<ToolType>(TOOLS.PEN);
   const [color, setColor] = useState<string>(COLORS[0]);
   const [penThickness, setPenThickness] = useState(2);
+  const [textFontSize, setTextFontSize] = useState<number>(24);
 
   const [lines, setLines] = useState<LineData[]>([]);
   const [texts, setTexts] = useState<TextData[]>([]);
@@ -220,8 +163,6 @@ export default function Whiteboard() {
   const [images, setImages] = useState<MediaData[]>([]);
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [currentLasso, setCurrentLasso] = useState<number[]>([]);
-  const [pointers, setPointers] = useState<{ x: number; y: number; color: string; id: string; name?: string }[]>([]);
   const [polygonSides, setPolygonSides] = useState<number>(4);
   const [showInfo, setShowInfo] = useState<boolean>(false);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; id: string } | null>(null);
@@ -249,9 +190,7 @@ export default function Whiteboard() {
   const [canWrite, setCanWrite] = useState<boolean>(true);
   const [allGuestsLocked, setAllGuestsLocked] = useState<boolean>(false);
   const [participants, setParticipants] = useState<ParticipantInfo[]>([]);
-  const [remoteCursors, setRemoteCursors] = useState<
-    Record<string, { name: string; color: string; x: number; y: number }>
-  >({});
+  const [remoteCursors, setRemoteCursors] = useState<Record<string, RemoteCursorData>>({});
   const [showCollabPanel, setShowCollabPanel] = useState<boolean>(false);
   const [copiedType, setCopiedType] = useState<'link' | 'code' | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -260,14 +199,21 @@ export default function Whiteboard() {
   const unsubscribesRef = useRef<Array<() => void>>([]);
   const roomCodeRef = useRef<string | null>(null);
   const isHostRef = useRef<boolean>(false);
+  const allGuestsLockedRef = useRef<boolean>(false);
   const lastEmitTimeRef = useRef<number>(0);
   const lastCursorEmitRef = useRef<number>(0);
   const lastCursorPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const lastClearedAtRef = useRef<number>(0);
-  const lastPingIdRef = useRef<string>('');
   const prevCanWriteRef = useRef<boolean | null>(null);
   const prevGlobalLockRef = useRef<boolean | null>(null);
   const activeDrawingIdRef = useRef<string | null>(null);
+  const activeDrawingRef = useRef<
+    | { kind: 'line'; item: LineData }
+    | { kind: 'eraser'; item: LineData }
+    | { kind: 'shape'; item: ShapeData }
+    | { kind: 'lasso'; points: number[] }
+    | null
+  >(null);
   const toastTimerRef = useRef<any>(null);
   const reconnectTimeoutRef = useRef<any>(null);
   const reconnectAttemptRef = useRef<number>(0);
@@ -280,6 +226,10 @@ export default function Whiteboard() {
     isHostRef.current = isHost;
   }, [isHost]);
 
+  useEffect(() => {
+    allGuestsLockedRef.current = allGuestsLocked;
+  }, [allGuestsLocked]);
+
   // Effective write permission: true when offline/local, or when Host, or when Guest has canWrite and global guest lock is off
   const effectiveCanWrite = !roomCode || isHost || (canWrite && !allGuestsLocked);
 
@@ -287,8 +237,15 @@ export default function Whiteboard() {
 
   const stageRef = useRef<any>(null);
   const mediaLayerRef = useRef<any>(null);
+  const layer3Ref = useRef<any>(null);
+  const activeDrawLayerRef = useRef<any>(null);
+  const activeStrokeNodeRef = useRef<any>(null);
+  const activeEraserNodeRef = useRef<any>(null);
+  const activeRectNodeRef = useRef<any>(null);
+  const activeEllipseNodeRef = useRef<any>(null);
   const mediaTransformerRef = useRef<any>(null);
   const annotationTransformerRef = useRef<any>(null);
+  const stageTransformRef = useRef<{ x: number; y: number; scale: number }>({ x: 0, y: 0, scale: 1 });
 
   // History state
   const [history, setHistory] = useState<HistoryState[]>([{ lines: [], shapes: [], texts: [], images: [] }]);
@@ -303,6 +260,7 @@ export default function Whiteboard() {
     value: string;
     fontSize?: number;
     color?: string;
+    fontStyle?: 'normal' | 'bold' | 'italic';
     _createdAt?: number;
   } | null>(null);
   const textInputRef = useRef<HTMLTextAreaElement>(null);
@@ -365,9 +323,15 @@ export default function Whiteboard() {
     if (!effectiveCanWrite) {
       isDrawing.current = false;
       activeDrawingIdRef.current = null;
+      activeDrawingRef.current = null;
+      if (activeStrokeNodeRef.current) activeStrokeNodeRef.current.visible(false);
+      if (activeRectNodeRef.current) activeRectNodeRef.current.visible(false);
+      if (activeEllipseNodeRef.current) activeEllipseNodeRef.current.visible(false);
+      if (activeEraserNodeRef.current) activeEraserNodeRef.current.visible(false);
+      activeDrawLayerRef.current?.batchDraw();
+      layer3Ref.current?.batchDraw();
       setSelectedId(null);
       setTextInput(null);
-      setCurrentLasso([]);
       setContextMenu(null);
       setTool(TOOLS.PAN);
     } else if (tool === TOOLS.PAN && isPageLocked) {
@@ -600,6 +564,7 @@ export default function Whiteboard() {
             );
           }
           prevGlobalLockRef.current = locked;
+          allGuestsLockedRef.current = locked;
           setAllGuestsLocked(locked);
 
           if (typeof data.pageCols === 'number') setPageCols(Math.max(1, data.pageCols));
@@ -612,19 +577,6 @@ export default function Whiteboard() {
             setTexts([]);
             setImages([]);
             setSelectedId(null);
-          }
-
-          if (data.pingId && data.pingId !== lastPingIdRef.current) {
-            lastPingIdRef.current = data.pingId;
-            setPointers((prev) => [
-              ...prev.filter((p) => p.id !== data.pingId),
-              {
-                id: data.pingId,
-                x: Number(data.pingX) || 0,
-                y: Number(data.pingY) || 0,
-                color: data.pingColor || '#000000',
-              },
-            ]);
           }
         },
         (err) => handleSyncIssue(`rooms/${targetCode}`, err)
@@ -661,56 +613,78 @@ export default function Whiteboard() {
             setIsHost(Boolean(myDoc.isHost));
           }
 
-          // Filter out kicked participants
+          // Filter out kicked participants and compute formatted list cleanly without nested setState
+          const now = Date.now();
+          const currentGlobalLock = allGuestsLockedRef.current;
           const activeList = allDocs.filter((p) => !p.kicked);
-          setAllGuestsLocked((currentGlobalLock) => {
-            const formatted: ParticipantInfo[] = activeList
-              .map((p) => ({
+          const formatted: ParticipantInfo[] = activeList
+            .map((p) => {
+              const lastSeenMs = Number(p.lastSeen) || 0;
+              const isFreshCursor = Boolean(p.cursorActive) && (lastSeenMs === 0 || now - lastSeenMs < 25000);
+              return {
                 userId: p.userId,
                 name: p.name || 'Guest',
                 color: p.color || '#2563EB',
                 isHost: Boolean(p.isHost),
                 canWrite: Boolean(p.canWrite),
                 effectiveCanWrite: Boolean(p.isHost || (p.canWrite && !currentGlobalLock)),
-                cursor: p.cursorActive ? { x: Number(p.cursorX) || 0, y: Number(p.cursorY) || 0 } : null,
-              }))
-              .sort((a, b) => (a.isHost === b.isHost ? a.name.localeCompare(b.name) : a.isHost ? -1 : 1));
+                cursor: isFreshCursor ? { x: Number(p.cursorX) || 0, y: Number(p.cursorY) || 0 } : null,
+              };
+            })
+            .sort((a, b) => (a.isHost === b.isHost ? a.name.localeCompare(b.name) : a.isHost ? -1 : 1));
 
-            setParticipants(formatted);
+          setParticipants(formatted);
 
-            const nextCursors: Record<string, { name: string; color: string; x: number; y: number }> = {};
-            for (const p of formatted) {
-              if (p.userId !== userId && p.cursor) {
-                nextCursors[p.userId] = {
-                  name: p.name,
-                  color: p.color,
-                  x: p.cursor.x,
-                  y: p.cursor.y,
-                };
-              }
+          const nextCursors: Record<string, RemoteCursorData> = {};
+          for (const p of formatted) {
+            if (p.userId !== userId && p.cursor) {
+              nextCursors[p.userId] = {
+                name: p.name,
+                color: p.color,
+                x: p.cursor.x,
+                y: p.cursor.y,
+              };
             }
-            setRemoteCursors(nextCursors);
-            return currentGlobalLock;
+          }
+          setRemoteCursors((prev) => {
+            const prevKeys = Object.keys(prev);
+            const nextKeys = Object.keys(nextCursors);
+            if (
+              prevKeys.length === nextKeys.length &&
+              nextKeys.every(
+                (k) =>
+                  prev[k] &&
+                  prev[k].x === nextCursors[k].x &&
+                  prev[k].y === nextCursors[k].y &&
+                  prev[k].name === nextCursors[k].name &&
+                  prev[k].color === nextCursors[k].color
+              )
+            ) {
+              return prev;
+            }
+            return nextCursors;
           });
         },
         (err) => handleSyncIssue(`rooms/${targetCode}/participants`, err)
       );
 
-      // 3. Listen to Board Elements subcollection (strokes, shapes, text, media)
+      // 3. Listen to Board Elements subcollection (batched updates for strokes, shapes, text, media)
       const elementsColRef = collection(db, 'rooms', targetCode, 'elements');
       const unsubElements = onSnapshot(
         elementsColRef,
         (snap) => {
           markConnected();
+          const removedIds = new Set<string>();
+          const upsertedLines: LineData[] = [];
+          const upsertedShapes: ShapeData[] = [];
+          const upsertedTexts: TextData[] = [];
+          const upsertedMedias: SerializedMediaData[] = [];
+
           snap.docChanges().forEach((change) => {
             const data = change.doc.data();
             const elId = data.id || change.doc.id;
             if (change.type === 'removed') {
-              setLines((prev) => prev.filter((l) => l.id !== elId));
-              setShapes((prev) => prev.filter((s) => s.id !== elId));
-              setTexts((prev) => prev.filter((t) => t.id !== elId));
-              setImages((prev) => prev.filter((i) => i.id !== elId));
-              setSelectedId((prev) => (prev === elId ? null : prev));
+              removedIds.add(elId);
               return;
             }
 
@@ -728,39 +702,60 @@ export default function Whiteboard() {
             if (!parsed || !parsed.id) return;
 
             if (data.kind === 'line') {
-              setLines((prev) => {
-                const idx = prev.findIndex((l) => l.id === parsed.id);
-                if (idx >= 0) {
-                  const next = [...prev];
-                  next[idx] = parsed;
-                  return next;
-                }
-                return [...prev, parsed];
-              });
+              upsertedLines.push(parsed);
             } else if (data.kind === 'shape') {
-              setShapes((prev) => {
-                const idx = prev.findIndex((s) => s.id === parsed.id);
-                if (idx >= 0) {
-                  const next = [...prev];
-                  next[idx] = parsed;
-                  return next;
-                }
-                return [...prev, parsed];
-              });
+              upsertedShapes.push(parsed);
             } else if (data.kind === 'text') {
-              setTexts((prev) => {
-                const idx = prev.findIndex((t) => t.id === parsed.id);
-                if (idx >= 0) {
-                  const next = [...prev];
-                  next[idx] = parsed;
-                  return next;
-                }
-                return [...prev, parsed];
-              });
+              upsertedTexts.push(parsed);
             } else if (data.kind === 'media') {
-              hydrateMediaItem(parsed as SerializedMediaData);
+              upsertedMedias.push(parsed as SerializedMediaData);
             }
           });
+
+          if (removedIds.size > 0 || upsertedLines.length > 0) {
+            setLines((prev) => {
+              let next = removedIds.size > 0 ? prev.filter((l) => !removedIds.has(l.id)) : [...prev];
+              for (const item of upsertedLines) {
+                const idx = next.findIndex((l) => l.id === item.id);
+                if (idx >= 0) next[idx] = item;
+                else next.push(item);
+              }
+              return next;
+            });
+          }
+
+          if (removedIds.size > 0 || upsertedShapes.length > 0) {
+            setShapes((prev) => {
+              let next = removedIds.size > 0 ? prev.filter((s) => !removedIds.has(s.id)) : [...prev];
+              for (const item of upsertedShapes) {
+                const idx = next.findIndex((s) => s.id === item.id);
+                if (idx >= 0) next[idx] = item;
+                else next.push(item);
+              }
+              return next;
+            });
+          }
+
+          if (removedIds.size > 0 || upsertedTexts.length > 0) {
+            setTexts((prev) => {
+              let next = removedIds.size > 0 ? prev.filter((t) => !removedIds.has(t.id)) : [...prev];
+              for (const item of upsertedTexts) {
+                const idx = next.findIndex((t) => t.id === item.id);
+                if (idx >= 0) next[idx] = item;
+                else next.push(item);
+              }
+              return next;
+            });
+          }
+
+          if (removedIds.size > 0) {
+            setImages((prev) => prev.filter((i) => !removedIds.has(i.id)));
+            setSelectedId((prev) => (prev && removedIds.has(prev) ? null : prev));
+          }
+
+          for (const media of upsertedMedias) {
+            hydrateMediaItem(media);
+          }
         },
         (err) => handleSyncIssue(`rooms/${targetCode}/elements`, err)
       );
@@ -946,9 +941,9 @@ export default function Whiteboard() {
           setSelectedId(null);
 
           lastClearedAtRef.current = Number(roomData.clearedAt) || 0;
-          lastPingIdRef.current = roomData.pingId || '';
           prevCanWriteRef.current = initialCanWrite;
           prevGlobalLockRef.current = Boolean(roomData.allGuestsLocked);
+          allGuestsLockedRef.current = Boolean(roomData.allGuestsLocked);
 
           roomCodeRef.current = cleanCode;
           setRoomCode(cleanCode);
@@ -1138,11 +1133,16 @@ export default function Whiteboard() {
     }
   }, [tool]);
 
-  // Video animation loop for smooth rendering on the Media Layer
+  // Keep stageTransformRef updated for zero-re-render dragBoundFunc on media
+  useEffect(() => {
+    stageTransformRef.current = { x: stagePos.x, y: stagePos.y, scale: stageScale };
+  }, [stagePos, stageScale]);
+
+  // Video animation loop — only run while at least one video is actively playing
   useEffect(() => {
     let animId: number;
-    const hasVideos = images.some((m) => m.mediaType === 'video');
-    if (hasVideos) {
+    const hasPlayingVideos = images.some((m) => m.mediaType === 'video' && m.isPlaying);
+    if (hasPlayingVideos) {
       const tick = () => {
         if (mediaLayerRef.current) {
           mediaLayerRef.current.batchDraw();
@@ -1158,11 +1158,13 @@ export default function Whiteboard() {
 
   useEffect(() => {
     if (textInput && textInputRef.current) {
-      if (document.activeElement !== textInputRef.current) {
-        setTimeout(() => {
-          textInputRef.current?.focus();
-        }, 50);
-      }
+      setTimeout(() => {
+        if (textInputRef.current) {
+          textInputRef.current.focus();
+          const len = textInputRef.current.value.length;
+          textInputRef.current.setSelectionRange(len, len);
+        }
+      }, 30);
     }
   }, [textInput]);
 
@@ -1171,10 +1173,14 @@ export default function Whiteboard() {
     if (!mediaTransformerRef.current || !annotationTransformerRef.current || !stageRef.current) return;
 
     if (!effectiveCanWrite || tool !== TOOLS.SELECT || !selectedId) {
-      mediaTransformerRef.current.nodes([]);
-      annotationTransformerRef.current.nodes([]);
-      mediaTransformerRef.current.getLayer()?.batchDraw();
-      annotationTransformerRef.current.getLayer()?.batchDraw();
+      if (mediaTransformerRef.current.nodes().length > 0) {
+        mediaTransformerRef.current.nodes([]);
+        mediaTransformerRef.current.getLayer()?.batchDraw();
+      }
+      if (annotationTransformerRef.current.nodes().length > 0) {
+        annotationTransformerRef.current.nodes([]);
+        annotationTransformerRef.current.getLayer()?.batchDraw();
+      }
       return;
     }
 
@@ -1190,10 +1196,14 @@ export default function Whiteboard() {
       selectedText?.isLocked;
 
     if (isLocked) {
-      mediaTransformerRef.current.nodes([]);
-      annotationTransformerRef.current.nodes([]);
-      mediaTransformerRef.current.getLayer()?.batchDraw();
-      annotationTransformerRef.current.getLayer()?.batchDraw();
+      if (mediaTransformerRef.current.nodes().length > 0) {
+        mediaTransformerRef.current.nodes([]);
+        mediaTransformerRef.current.getLayer()?.batchDraw();
+      }
+      if (annotationTransformerRef.current.nodes().length > 0) {
+        annotationTransformerRef.current.nodes([]);
+        annotationTransformerRef.current.getLayer()?.batchDraw();
+      }
       return;
     }
 
@@ -1216,15 +1226,16 @@ export default function Whiteboard() {
 
   useEffect(() => {
     if (shouldSaveHistory) {
-      const nextHistory = history.slice(0, historyStep + 1);
-      nextHistory.push({
-        lines: lines.map((l) => ({ ...l, points: [...l.points] })),
-        shapes: shapes.map((s) => ({ ...s, points: s.points ? [...s.points] : undefined })),
-        texts: texts.map((t) => ({ ...t })),
-        images: images.map((i) => ({ ...i })),
+      // Elements are treated immutably in React state, so shallow array copies avoid expensive deep point cloning; cap at 50 entries
+      const sliced = history.slice(Math.max(0, historyStep + 1 - 49), historyStep + 1);
+      sliced.push({
+        lines: [...lines],
+        shapes: [...shapes],
+        texts: [...texts],
+        images: [...images],
       });
-      setHistory(nextHistory);
-      setHistoryStep(nextHistory.length - 1);
+      setHistory(sliced);
+      setHistoryStep(sliced.length - 1);
       setShouldSaveHistory(false);
     }
   }, [shouldSaveHistory, lines, shapes, texts, images, history, historyStep]);
@@ -1322,53 +1333,171 @@ export default function Whiteboard() {
     sendBoardOp({ type: 'delete-item', id: idToDelete });
   };
 
-  const toggleLockItem = (id: string) => {
-    if (!effectiveCanWrite) return;
-    setLines((prev) =>
-      prev.map((l) => {
-        if (l.id === id) {
-          const updated = { ...l, isLocked: !l.isLocked };
-          sendBoardOp({ type: 'upsert-line', item: updated });
-          return updated;
-        }
-        return l;
-      })
-    );
-    setShapes((prev) =>
-      prev.map((s) => {
-        if (s.id === id) {
-          const updated = { ...s, isLocked: !s.isLocked };
-          sendBoardOp({ type: 'upsert-shape', item: updated });
-          return updated;
-        }
-        return s;
-      })
-    );
-    setTexts((prev) =>
-      prev.map((t) => {
-        if (t.id === id) {
-          const updated = { ...t, isLocked: !t.isLocked };
-          sendBoardOp({ type: 'upsert-text', item: updated });
-          return updated;
-        }
-        return t;
-      })
-    );
-    setImages((prev) =>
-      prev.map((i) => {
-        if (i.id === id) {
-          const updated = { ...i, isLocked: !i.isLocked };
-          const serialized = serializeMediaItem(updated);
-          if (serialized) sendBoardOp({ type: 'upsert-media', item: serialized });
-          return updated;
-        }
-        return i;
-      })
-    );
-    setShouldSaveHistory(true);
-  };
+  const toggleLockItem = useCallback(
+    (id: string) => {
+      if (!effectiveCanWrite) return;
+      setLines((prev) =>
+        prev.map((l) => {
+          if (l.id === id) {
+            const updated = { ...l, isLocked: !l.isLocked };
+            sendBoardOp({ type: 'upsert-line', item: updated });
+            return updated;
+          }
+          return l;
+        })
+      );
+      setShapes((prev) =>
+        prev.map((s) => {
+          if (s.id === id) {
+            const updated = { ...s, isLocked: !s.isLocked };
+            sendBoardOp({ type: 'upsert-shape', item: updated });
+            return updated;
+          }
+          return s;
+        })
+      );
+      setTexts((prev) =>
+        prev.map((t) => {
+          if (t.id === id) {
+            const updated = { ...t, isLocked: !t.isLocked };
+            sendBoardOp({ type: 'upsert-text', item: updated });
+            return updated;
+          }
+          return t;
+        })
+      );
+      setImages((prev) =>
+        prev.map((i) => {
+          if (i.id === id) {
+            const updated = { ...i, isLocked: !i.isLocked };
+            const serialized = serializeMediaItem(updated);
+            if (serialized) sendBoardOp({ type: 'upsert-media', item: serialized });
+            return updated;
+          }
+          return i;
+        })
+      );
+      setShouldSaveHistory(true);
+    },
+    [effectiveCanWrite, sendBoardOp, serializeMediaItem]
+  );
 
-  const toggleVideoPlay = (id: string) => {
+  const startEditingText = useCallback(
+    (t: TextData) => {
+      if (!effectiveCanWrite || t.isLocked) return;
+      setSelectedId(t.id);
+      setColor(t.color);
+      setTextFontSize(t.fontSize || 24);
+      setTextInput({
+        id: t.id,
+        x: t.x,
+        y: t.y,
+        value: t.text,
+        fontSize: t.fontSize || 24,
+        color: t.color,
+        fontStyle: t.fontStyle || 'normal',
+        _createdAt: Date.now(),
+      });
+    },
+    [effectiveCanWrite]
+  );
+
+  const toggleTextBold = useCallback(
+    (targetId?: string) => {
+      const id = targetId || selectedId;
+      if (!effectiveCanWrite || !id) return;
+      const targetText = texts.find((t) => t.id === id);
+      if (!targetText || targetText.isLocked) return;
+
+      const nextStyle: 'normal' | 'bold' = targetText.fontStyle === 'bold' ? 'normal' : 'bold';
+      setTexts((prev) =>
+        prev.map((t) => {
+          if (t.id === id) {
+            const updated: TextData = { ...t, fontStyle: nextStyle };
+            sendBoardOp({ type: 'upsert-text', item: updated });
+            return updated;
+          }
+          return t;
+        })
+      );
+      setShouldSaveHistory(true);
+    },
+    [effectiveCanWrite, selectedId, texts, sendBoardOp]
+  );
+
+  const duplicateSelected = useCallback(() => {
+    if (!effectiveCanWrite || !selectedId) return;
+
+    const selText = texts.find((t) => t.id === selectedId);
+    if (selText) {
+      const newText: TextData = {
+        ...selText,
+        id: uuidv4(),
+        x: selText.x + 24,
+        y: selText.y + 24,
+        timestamp: Date.now(),
+        isLocked: false,
+      };
+      setTexts((prev) => [...prev, newText]);
+      sendBoardOp({ type: 'upsert-text', item: newText });
+      setSelectedId(newText.id);
+      setShouldSaveHistory(true);
+      return;
+    }
+
+    const selShape = shapes.find((s) => s.id === selectedId);
+    if (selShape) {
+      const newShape: ShapeData = {
+        ...selShape,
+        id: uuidv4(),
+        x: selShape.x + 24,
+        y: selShape.y + 24,
+        timestamp: Date.now(),
+        isLocked: false,
+      };
+      setShapes((prev) => [...prev, newShape]);
+      sendBoardOp({ type: 'upsert-shape', item: newShape });
+      setSelectedId(newShape.id);
+      setShouldSaveHistory(true);
+      return;
+    }
+
+    const selLine = lines.find((l) => l.id === selectedId);
+    if (selLine) {
+      const newLine: LineData = {
+        ...selLine,
+        id: uuidv4(),
+        x: (selLine.x || 0) + 24,
+        y: (selLine.y || 0) + 24,
+        timestamp: Date.now(),
+        isLocked: false,
+      };
+      setLines((prev) => [...prev, newLine]);
+      sendBoardOp({ type: 'upsert-line', item: newLine });
+      setSelectedId(newLine.id);
+      setShouldSaveHistory(true);
+      return;
+    }
+
+    const selMedia = images.find((i) => i.id === selectedId);
+    if (selMedia) {
+      const newMedia: MediaData = {
+        ...selMedia,
+        id: uuidv4(),
+        x: selMedia.x + 24,
+        y: selMedia.y + 24,
+        timestamp: Date.now(),
+        isLocked: false,
+      };
+      setImages((prev) => [...prev, newMedia]);
+      const serialized = serializeMediaItem(newMedia);
+      if (serialized) sendBoardOp({ type: 'upsert-media', item: serialized });
+      setSelectedId(newMedia.id);
+      setShouldSaveHistory(true);
+    }
+  }, [effectiveCanWrite, selectedId, texts, shapes, lines, images, sendBoardOp, serializeMediaItem]);
+
+  const toggleVideoPlay = useCallback((id: string) => {
     setImages((prev) =>
       prev.map((item) => {
         if (item.id === id && item.mediaType === 'video' && item.element instanceof HTMLVideoElement) {
@@ -1383,7 +1512,7 @@ export default function Whiteboard() {
         return item;
       })
     );
-  };
+  }, []);
 
   const toggleVideoMute = (id: string) => {
     setImages((prev) =>
@@ -1476,6 +1605,33 @@ export default function Whiteboard() {
         deleteSelected();
       }
 
+      // Enter or F2 opens inline edit mode on selected text
+      if ((e.key === 'Enter' || e.key === 'F2') && selectedId) {
+        const selText = texts.find((t) => t.id === selectedId);
+        if (selText && !selText.isLocked) {
+          e.preventDefault();
+          startEditingText(selText);
+          return;
+        }
+      }
+
+      // Ctrl+D or Cmd+D duplicates selected element
+      if ((e.key === 'd' || e.key === 'D') && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        duplicateSelected();
+        return;
+      }
+
+      // Ctrl+B or Cmd+B toggles bold on selected text
+      if ((e.key === 'b' || e.key === 'B') && (e.ctrlKey || e.metaKey) && selectedId) {
+        const selText = texts.find((t) => t.id === selectedId);
+        if (selText && !selText.isLocked) {
+          e.preventDefault();
+          toggleTextBold(selText.id);
+          return;
+        }
+      }
+
       if (e.key === 'z' && (e.ctrlKey || e.metaKey) && !e.shiftKey) {
         undo();
       }
@@ -1489,7 +1645,7 @@ export default function Whiteboard() {
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [selectedId, textInput, history, historyStep, effectiveCanWrite]);
+  }, [selectedId, textInput, history, historyStep, effectiveCanWrite, texts, startEditingText, duplicateSelected, toggleTextBold]);
 
   const getViewportCenterOnPage = useCallback(
     (itemW: number, itemH: number) => {
@@ -1564,34 +1720,11 @@ export default function Whiteboard() {
     };
   };
 
-  const broadcastPointerPing = (pointer: { id: string; x: number; y: number; color: string }) => {
-    const activeRoom = roomCodeRef.current;
-    if (!activeRoom) return;
-    lastPingIdRef.current = pointer.id;
-    updateDoc(doc(db, 'rooms', activeRoom), {
-      pingId: pointer.id.slice(0, 128),
-      pingX: pointer.x,
-      pingY: pointer.y,
-      pingColor: (pointer.color || '#000000').slice(0, 32),
-      updatedAt: Date.now(),
-    }).catch((err) => handleFirestoreError(err, OperationType.UPDATE, `rooms/${activeRoom}`));
-  };
-
   const handleContextMenu = (e: any) => {
     e.evt.preventDefault();
     if (!effectiveCanWrite) return;
     const stage = e.target.getStage();
     if (!stage) return;
-
-    if (e.evt.shiftKey) {
-      const pos = getStagePointerPos(stage);
-      if (pos) {
-        const pointer = { x: pos.x, y: pos.y, color: 'black', id: uuidv4() };
-        setPointers([pointer]);
-        broadcastPointerPing(pointer);
-      }
-      return;
-    }
 
     const clickedOnEmpty =
       e.target === stage || e.target.name() === 'background' || e.target.name() === 'page-grid';
@@ -1618,17 +1751,6 @@ export default function Whiteboard() {
 
     if (!effectiveCanWrite) return;
 
-    // Shift + Click for ping arrow
-    if (e.evt.shiftKey && tool !== TOOLS.ERASER) {
-      const pos = getStagePointerPos(stage);
-      if (pos) {
-        const pointer = { x: pos.x, y: pos.y, color: 'black', id: uuidv4() };
-        setPointers([pointer]);
-        broadcastPointerPing(pointer);
-      }
-      return;
-    }
-
     const clickedOnEmpty =
       e.target === stage || e.target.name() === 'background' || e.target.name() === 'page-grid';
     if (clickedOnEmpty) {
@@ -1646,24 +1768,29 @@ export default function Whiteboard() {
     if (tool === TOOLS.SELECT || tool === TOOLS.PAN) return;
 
     if (tool === TOOLS.TEXT) {
-      // If clicking on an existing unlocked text node while in TEXT tool, edit that text instead of creating a duplicate
+      // Check if clicking on or near an existing unlocked text element
       const targetId = e.target?.id?.();
-      const existingText = targetId ? texts.find((t) => t.id === targetId) : undefined;
-      if (existingText && !existingText.isLocked) {
-        setSelectedId(existingText.id);
-        setColor(existingText.color);
-        setTextInput({
-          id: existingText.id,
-          x: existingText.x,
-          y: existingText.y,
-          value: existingText.text,
-          fontSize: existingText.fontSize,
-          color: existingText.color,
-          _createdAt: Date.now(),
+      let existingText = targetId ? texts.find((t) => t.id === targetId) : undefined;
+      if (!existingText) {
+        existingText = texts.find((t) => {
+          const w = (t.text.length * (t.fontSize || 20) * 0.6) + 30;
+          const h = ((t.fontSize || 20) * 1.5) + 20;
+          return pos.x >= t.x - 10 && pos.x <= t.x + w && pos.y >= t.y - 10 && pos.y <= t.y + h;
         });
+      }
+      if (existingText && !existingText.isLocked) {
+        startEditingText(existingText);
         return;
       }
-      setTextInput({ x: pos.x, y: pos.y, value: '', fontSize: 20, color, _createdAt: Date.now() });
+      setTextInput({
+        x: pos.x,
+        y: pos.y,
+        value: '',
+        fontSize: textFontSize,
+        color,
+        fontStyle: 'normal',
+        _createdAt: Date.now(),
+      });
       return;
     }
 
@@ -1689,7 +1816,23 @@ export default function Whiteboard() {
     }
 
     if (tool === TOOLS.AREA_ERASER) {
-      setCurrentLasso([pos.x, pos.y]);
+      const pts = [pos.x, pos.y];
+      activeDrawingRef.current = { kind: 'lasso', points: pts };
+      const strokeNode = activeStrokeNodeRef.current;
+      if (strokeNode) {
+        strokeNode.x(0);
+        strokeNode.y(0);
+        strokeNode.points(pts);
+        strokeNode.stroke('#ef4444');
+        strokeNode.fill('rgba(239, 68, 68, 0.2)');
+        strokeNode.strokeWidth(2);
+        strokeNode.dash([5, 5]);
+        strokeNode.opacity(1);
+        strokeNode.tension(0);
+        strokeNode.closed(true);
+        strokeNode.visible(true);
+        activeDrawLayerRef.current?.batchDraw();
+      }
       return;
     }
 
@@ -1710,7 +1853,22 @@ export default function Whiteboard() {
         strokeWidth,
         timestamp: Date.now(),
       };
-      setShapes((prev) => [...prev, newShape]);
+      activeDrawingRef.current = { kind: 'shape', item: newShape };
+      const strokeNode = activeStrokeNodeRef.current;
+      if (strokeNode) {
+        strokeNode.x(0);
+        strokeNode.y(0);
+        strokeNode.points(newShape.points);
+        strokeNode.stroke(color);
+        strokeNode.fill(undefined);
+        strokeNode.strokeWidth(strokeWidth);
+        strokeNode.dash([]);
+        strokeNode.opacity(1);
+        strokeNode.tension(0);
+        strokeNode.closed(false);
+        strokeNode.visible(true);
+        activeDrawLayerRef.current?.batchDraw();
+      }
     } else if (tool === TOOLS.RECTANGLE) {
       const newShape: ShapeData = {
         id,
@@ -1725,7 +1883,36 @@ export default function Whiteboard() {
         sides: polygonSides,
         isRegular: e.evt.ctrlKey || e.evt.metaKey,
       };
-      setShapes((prev) => [...prev, newShape]);
+      activeDrawingRef.current = { kind: 'shape', item: newShape };
+      if (polygonSides !== 4) {
+        const strokeNode = activeStrokeNodeRef.current;
+        if (strokeNode) {
+          strokeNode.x(pos.x);
+          strokeNode.y(pos.y);
+          strokeNode.points([]);
+          strokeNode.stroke(color);
+          strokeNode.fill(undefined);
+          strokeNode.strokeWidth(strokeWidth);
+          strokeNode.dash([]);
+          strokeNode.opacity(1);
+          strokeNode.tension(0);
+          strokeNode.closed(true);
+          strokeNode.visible(true);
+          activeDrawLayerRef.current?.batchDraw();
+        }
+      } else {
+        const rectNode = activeRectNodeRef.current;
+        if (rectNode) {
+          rectNode.x(pos.x);
+          rectNode.y(pos.y);
+          rectNode.width(0);
+          rectNode.height(0);
+          rectNode.stroke(color);
+          rectNode.strokeWidth(strokeWidth);
+          rectNode.visible(true);
+          activeDrawLayerRef.current?.batchDraw();
+        }
+      }
     } else if (tool === TOOLS.CIRCLE) {
       const newShape: ShapeData = {
         id,
@@ -1739,7 +1926,37 @@ export default function Whiteboard() {
         timestamp: Date.now(),
         isRegular: e.evt.ctrlKey || e.evt.metaKey,
       };
-      setShapes((prev) => [...prev, newShape]);
+      activeDrawingRef.current = { kind: 'shape', item: newShape };
+      const ellipseNode = activeEllipseNodeRef.current;
+      if (ellipseNode) {
+        ellipseNode.x(pos.x);
+        ellipseNode.y(pos.y);
+        ellipseNode.radiusX(0);
+        ellipseNode.radiusY(0);
+        ellipseNode.stroke(color);
+        ellipseNode.strokeWidth(strokeWidth);
+        ellipseNode.visible(true);
+        activeDrawLayerRef.current?.batchDraw();
+      }
+    } else if (tool === TOOLS.ERASER) {
+      const newLine: LineData = {
+        id,
+        tool,
+        x: 0,
+        y: 0,
+        points: [pos.x, pos.y],
+        color: '#ffffff',
+        strokeWidth,
+        timestamp: Date.now(),
+      };
+      activeDrawingRef.current = { kind: 'eraser', item: newLine };
+      const eraserNode = activeEraserNodeRef.current;
+      if (eraserNode) {
+        eraserNode.points(newLine.points);
+        eraserNode.strokeWidth(strokeWidth);
+        eraserNode.visible(true);
+        layer3Ref.current?.batchDraw();
+      }
     } else {
       const newLine: LineData = {
         id,
@@ -1747,11 +1964,26 @@ export default function Whiteboard() {
         x: 0,
         y: 0,
         points: [pos.x, pos.y],
-        color: tool === TOOLS.ERASER ? '#ffffff' : color,
+        color,
         strokeWidth,
         timestamp: Date.now(),
       };
-      setLines((prev) => [...prev, newLine]);
+      activeDrawingRef.current = { kind: 'line', item: newLine };
+      const strokeNode = activeStrokeNodeRef.current;
+      if (strokeNode) {
+        strokeNode.x(0);
+        strokeNode.y(0);
+        strokeNode.points(newLine.points);
+        strokeNode.stroke(color);
+        strokeNode.fill(undefined);
+        strokeNode.strokeWidth(strokeWidth);
+        strokeNode.dash([]);
+        strokeNode.opacity(tool === TOOLS.MARKER ? 0.5 : 1);
+        strokeNode.tension(0.5);
+        strokeNode.closed(false);
+        strokeNode.visible(true);
+        activeDrawLayerRef.current?.batchDraw();
+      }
     }
   };
 
@@ -1812,76 +2044,95 @@ export default function Whiteboard() {
       return;
     }
 
-    if (tool === TOOLS.AREA_ERASER) {
-      setCurrentLasso((prev) => [...prev, pos.x, pos.y]);
+    const active = activeDrawingRef.current;
+    if (!active) return;
+
+    if (active.kind === 'lasso') {
+      const pts = active.points;
+      const lx = pts[pts.length - 2];
+      const ly = pts[pts.length - 1];
+      if ((pos.x - lx) * (pos.x - lx) + (pos.y - ly) * (pos.y - ly) < 9) return;
+      pts.push(pos.x, pos.y);
+      if (activeStrokeNodeRef.current) {
+        activeStrokeNodeRef.current.points(pts);
+        activeDrawLayerRef.current?.batchDraw();
+      }
       return;
     }
 
-    if (tool === TOOLS.LINE) {
-      setShapes((prev) => {
-        const lastShape = prev[prev.length - 1];
-        if (!lastShape || lastShape.type !== 'line') return prev;
-        const updated = {
-          ...lastShape,
-          points: [lastShape.points![0], lastShape.points![1], pos.x, pos.y],
-        };
-        sendBoardOp({ type: 'upsert-shape', item: updated }, true);
-        const next = [...prev];
-        next[next.length - 1] = updated;
-        return next;
-      });
-    } else if (tool === TOOLS.CIRCLE) {
-      setShapes((prev) => {
-        const lastShape = prev[prev.length - 1];
-        if (!lastShape || lastShape.type !== 'ellipse') return prev;
-        let width = Math.abs(pos.x - lastShape.x) * 2;
-        let height = Math.abs(pos.y - lastShape.y) * 2;
-
+    if (active.kind === 'shape') {
+      const shape = active.item;
+      if (shape.type === 'line' && shape.points) {
+        shape.points = [shape.points[0], shape.points[1], pos.x, pos.y];
+        if (activeStrokeNodeRef.current) {
+          activeStrokeNodeRef.current.points(shape.points);
+          activeDrawLayerRef.current?.batchDraw();
+        }
+        sendBoardOp({ type: 'upsert-shape', item: shape }, true);
+      } else if (shape.type === 'ellipse') {
+        let width = Math.abs(pos.x - shape.x) * 2;
+        let height = Math.abs(pos.y - shape.y) * 2;
         if (e.evt.ctrlKey || e.evt.metaKey) {
-          const dx = pos.x - lastShape.x;
-          const dy = pos.y - lastShape.y;
+          const dx = pos.x - shape.x;
+          const dy = pos.y - shape.y;
           const radius = Math.sqrt(dx * dx + dy * dy);
           width = radius * 2;
           height = radius * 2;
         }
-        const updated = { ...lastShape, width, height };
-        sendBoardOp({ type: 'upsert-shape', item: updated }, true);
-        const next = [...prev];
-        next[next.length - 1] = updated;
-        return next;
-      });
-    } else if (tool === TOOLS.RECTANGLE) {
-      setShapes((prev) => {
-        const lastShape = prev[prev.length - 1];
-        if (!lastShape || lastShape.type !== 'rectangle') return prev;
-        let width = pos.x - lastShape.x;
-        let height = pos.y - lastShape.y;
-
+        shape.width = width;
+        shape.height = height;
+        if (activeEllipseNodeRef.current) {
+          activeEllipseNodeRef.current.radiusX(width / 2);
+          activeEllipseNodeRef.current.radiusY(height / 2);
+          activeDrawLayerRef.current?.batchDraw();
+        }
+        sendBoardOp({ type: 'upsert-shape', item: shape }, true);
+      } else if (shape.type === 'rectangle') {
+        let width = pos.x - shape.x;
+        let height = pos.y - shape.y;
         if (e.evt.ctrlKey || e.evt.metaKey) {
           const size = Math.max(Math.abs(width), Math.abs(height));
           width = width < 0 ? -size : size;
           height = height < 0 ? -size : size;
         }
-        const updated = { ...lastShape, width, height };
-        sendBoardOp({ type: 'upsert-shape', item: updated }, true);
-        const next = [...prev];
-        next[next.length - 1] = updated;
-        return next;
-      });
-    } else {
-      setLines((prev) => {
-        const lastLine = prev[prev.length - 1];
-        if (!lastLine) return prev;
-        const updated = {
-          ...lastLine,
-          points: [...lastLine.points, pos.x, pos.y],
-        };
-        sendBoardOp({ type: 'upsert-line', item: updated }, true);
-        const next = [...prev];
-        next[next.length - 1] = updated;
-        return next;
-      });
+        shape.width = width;
+        shape.height = height;
+        const sides = shape.sides || 4;
+        if (sides !== 4 && activeStrokeNodeRef.current) {
+          activeStrokeNodeRef.current.points(getPolygonPoints(sides, width, height));
+          activeDrawLayerRef.current?.batchDraw();
+        } else if (activeRectNodeRef.current) {
+          activeRectNodeRef.current.width(width);
+          activeRectNodeRef.current.height(height);
+          activeDrawLayerRef.current?.batchDraw();
+        }
+        sendBoardOp({ type: 'upsert-shape', item: shape }, true);
+      }
+      return;
     }
+
+    // Freehand pen / marker / eraser — decimate points < 2.5px apart for smooth & fast splines
+    const lineItem = active.item;
+    const pts = lineItem.points;
+    const lastX = pts[pts.length - 2];
+    const lastY = pts[pts.length - 1];
+    const dx = pos.x - lastX;
+    const dy = pos.y - lastY;
+    if (dx * dx + dy * dy < 6.25) return;
+
+    pts.push(pos.x, pos.y);
+    if (active.kind === 'eraser') {
+      if (activeEraserNodeRef.current) {
+        activeEraserNodeRef.current.points(pts);
+        layer3Ref.current?.batchDraw();
+      }
+    } else {
+      if (activeStrokeNodeRef.current) {
+        activeStrokeNodeRef.current.points(pts);
+        activeDrawLayerRef.current?.batchDraw();
+      }
+    }
+    sendBoardOp({ type: 'upsert-line', item: lineItem }, true);
   };
 
   const handleMouseUp = () => {
@@ -1889,128 +2140,97 @@ export default function Whiteboard() {
     isDrawing.current = false;
     activeDrawingIdRef.current = null;
 
-    if (tool === TOOLS.AREA_ERASER && currentLasso.length > 4) {
-      const lassoShape: ShapeData = {
-        id: uuidv4(),
-        type: 'area_eraser',
-        x: 0,
-        y: 0,
-        points: currentLasso,
-        color: '#ffffff',
-        strokeWidth: 0,
-        timestamp: Date.now(),
-      };
-      setShapes((prev) => [...prev, lassoShape]);
-      sendBoardOp({ type: 'upsert-shape', item: lassoShape });
-      setSelectedId(null);
+    // Hide all imperative preview nodes
+    if (activeStrokeNodeRef.current) activeStrokeNodeRef.current.visible(false);
+    if (activeRectNodeRef.current) activeRectNodeRef.current.visible(false);
+    if (activeEllipseNodeRef.current) activeEllipseNodeRef.current.visible(false);
+    activeDrawLayerRef.current?.batchDraw();
+
+    if (activeEraserNodeRef.current) {
+      activeEraserNodeRef.current.visible(false);
+      layer3Ref.current?.batchDraw();
     }
 
-    if (tool === TOOLS.AREA_ERASER) {
-      setCurrentLasso([]);
+    const active = activeDrawingRef.current;
+    activeDrawingRef.current = null;
+    if (!active) return;
+
+    if (active.kind === 'lasso') {
+      if (active.points.length > 4) {
+        const lassoShape: ShapeData = {
+          id: uuidv4(),
+          type: 'area_eraser',
+          x: 0,
+          y: 0,
+          points: [...active.points],
+          color: '#ffffff',
+          strokeWidth: 0,
+          timestamp: Date.now(),
+        };
+        setShapes((prev) => [...prev, lassoShape]);
+        sendBoardOp({ type: 'upsert-shape', item: lassoShape });
+        setSelectedId(null);
+        setShouldSaveHistory(true);
+      }
+      return;
     }
 
-    if (tool === TOOLS.CIRCLE) {
-      setShapes((prev) => {
-        const last = prev[prev.length - 1];
-        if (last && last.type === 'ellipse') {
-          sendBoardOp({ type: 'upsert-shape', item: last });
-        }
-        return prev;
-      });
-    }
-
-    if (tool === TOOLS.RECTANGLE) {
-      setShapes((prev) => {
-        const last = prev[prev.length - 1];
-        if (!last || last.type !== 'rectangle') return prev;
-        const w = last.width || 0;
-        const h = last.height || 0;
-        const normX = w < 0 ? last.x + w : last.x;
-        const normY = h < 0 ? last.y + h : last.y;
-        const updated: ShapeData = {
-          ...last,
-          x: normX,
-          y: normY,
+    if (active.kind === 'shape') {
+      const s = active.item;
+      let finalized: ShapeData = { ...s };
+      if (s.type === 'rectangle') {
+        const w = s.width || 0;
+        const h = s.height || 0;
+        finalized = {
+          ...s,
+          x: w < 0 ? s.x + w : s.x,
+          y: h < 0 ? s.y + h : s.y,
           width: Math.abs(w),
           height: Math.abs(h),
         };
-        sendBoardOp({ type: 'upsert-shape', item: updated });
-        const next = [...prev];
-        next[next.length - 1] = updated;
-        return next;
-      });
-    }
-
-    if (tool === TOOLS.LINE) {
-      setShapes((prev) => {
-        const last = prev[prev.length - 1];
-        if (!last || last.type !== 'line' || !last.points) return prev;
-        const xs = last.points.filter((_, i) => i % 2 === 0);
-        const ys = last.points.filter((_, i) => i % 2 === 1);
+      } else if (s.type === 'line' && s.points) {
+        const xs = s.points.filter((_, i) => i % 2 === 0);
+        const ys = s.points.filter((_, i) => i % 2 === 1);
         const minX = Math.min(...xs);
         const minY = Math.min(...ys);
-        const updated: ShapeData = {
-          ...last,
+        finalized = {
+          ...s,
           x: minX,
           y: minY,
-          points: last.points.map((p, i) => (i % 2 === 0 ? p - minX : p - minY)),
+          points: s.points.map((p, i) => (i % 2 === 0 ? p - minX : p - minY)),
         };
-        sendBoardOp({ type: 'upsert-shape', item: updated });
-        const next = [...prev];
-        next[next.length - 1] = updated;
-        return next;
-      });
+      }
+      setShapes((prev) => [...prev, finalized]);
+      sendBoardOp({ type: 'upsert-shape', item: finalized });
+      setShouldSaveHistory(true);
+      return;
     }
 
-    if (tool === TOOLS.PEN || tool === TOOLS.MARKER || tool === TOOLS.ERASER) {
-      setLines((prev) => {
-        const last = prev[prev.length - 1];
-        if (!last) return prev;
-        if (last.tool === TOOLS.ERASER) {
-          sendBoardOp({ type: 'upsert-line', item: last });
-          return prev;
-        }
-        if ((last.x && last.x !== 0) || (last.y && last.y !== 0)) {
-          sendBoardOp({ type: 'upsert-line', item: last });
-          return prev;
-        }
-        const xs = last.points.filter((_, i) => i % 2 === 0);
-        const ys = last.points.filter((_, i) => i % 2 === 1);
-        const minX = Math.min(...xs);
-        const minY = Math.min(...ys);
-        const updated: LineData = {
-          ...last,
-          x: minX,
-          y: minY,
-          points: last.points.map((p, i) => (i % 2 === 0 ? p - minX : p - minY)),
-        };
-        sendBoardOp({ type: 'upsert-line', item: updated });
-        const next = [...prev];
-        next[next.length - 1] = updated;
-        return next;
-      });
+    // Finalize pen / marker / eraser line
+    const l = active.item;
+    const rawPts = l.points.length === 2 ? [l.points[0], l.points[1], l.points[0] + 0.1, l.points[1] + 0.1] : l.points;
+    let finalizedLine: LineData;
+    if (l.tool === TOOLS.ERASER) {
+      finalizedLine = { ...l, points: [...rawPts] };
+    } else {
+      let minX = Infinity;
+      let minY = Infinity;
+      for (let i = 0; i < rawPts.length; i += 2) {
+        if (rawPts[i] < minX) minX = rawPts[i];
+        if (rawPts[i + 1] < minY) minY = rawPts[i + 1];
+      }
+      finalizedLine = {
+        ...l,
+        x: minX,
+        y: minY,
+        points: rawPts.map((p, i) => (i % 2 === 0 ? p - minX : p - minY)),
+      };
     }
 
+    setLines((prev) => [...prev, finalizedLine]);
+    sendBoardOp({ type: 'upsert-line', item: finalizedLine });
     setShouldSaveHistory(true);
   };
-
-  const startEditingText = useCallback(
-    (t: TextData) => {
-      if (!effectiveCanWrite || t.isLocked) return;
-      setSelectedId(t.id);
-      setColor(t.color);
-      setTextInput({
-        id: t.id,
-        x: t.x,
-        y: t.y,
-        value: t.text,
-        fontSize: t.fontSize,
-        color: t.color,
-        _createdAt: Date.now(),
-      });
-    },
-    [effectiveCanWrite]
-  );
 
   const handleTextSubmit = (e?: React.FocusEvent) => {
     if (e && e.type === 'blur') {
@@ -2032,7 +2252,8 @@ export default function Whiteboard() {
                   y: textInput.y,
                   text: textInput.value,
                   color: textInput.color || color,
-                  fontSize: textInput.fontSize || t.fontSize || 20,
+                  fontSize: textInput.fontSize || t.fontSize || textFontSize,
+                  fontStyle: textInput.fontStyle || t.fontStyle || 'normal',
                 };
                 sendBoardOp({ type: 'upsert-text', item: updated });
                 return updated;
@@ -2057,18 +2278,20 @@ export default function Whiteboard() {
           y: textInput.y,
           text: textInput.value,
           color: textInput.color || color,
-          fontSize: textInput.fontSize || 20,
+          fontSize: textInput.fontSize || textFontSize,
+          fontStyle: textInput.fontStyle || 'normal',
           timestamp: Date.now(),
         };
         setTexts((prev) => [...prev, newText]);
         sendBoardOp({ type: 'upsert-text', item: newText });
+        setSelectedId(newText.id);
         setShouldSaveHistory(true);
       }
     }
     setTextInput(null);
   };
 
-  const handleKeyDown = (e: React.KeyboardEvent) => {
+  const handleTextAreaKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Escape') {
       e.preventDefault();
       setTextInput(null);
@@ -2271,149 +2494,193 @@ export default function Whiteboard() {
     }
   };
 
-  const handleDragEnd = (e: any, id: string, type: 'line' | 'shape' | 'text' | 'image') => {
-    e.cancelBubble = true;
-    if (!effectiveCanWrite) return;
-    const node = e.target;
-    const newX = node.x();
-    const newY = node.y();
+  const handleDragEnd = useCallback(
+    (e: any, id: string, type: 'line' | 'shape' | 'text' | 'image') => {
+      e.cancelBubble = true;
+      if (!effectiveCanWrite) return;
+      const node = e.target;
+      const newX = node.x();
+      const newY = node.y();
 
-    if (type === 'shape') {
-      setShapes((prev) =>
-        prev.map((s) => {
-          if (s.id === id) {
-            const updated = { ...s, x: newX, y: newY };
-            sendBoardOp({ type: 'upsert-shape', item: updated });
-            return updated;
-          }
-          return s;
-        })
-      );
-    } else if (type === 'text') {
-      setTexts((prev) =>
-        prev.map((t) => {
-          if (t.id === id) {
-            const updated = { ...t, x: newX, y: newY };
-            sendBoardOp({ type: 'upsert-text', item: updated });
-            return updated;
-          }
-          return t;
-        })
-      );
-    } else if (type === 'image') {
-      setImages((prev) =>
-        prev.map((i) => {
-          if (i.id === id) {
-            const updated = { ...i, x: newX, y: newY };
-            const serialized = serializeMediaItem(updated);
-            if (serialized) sendBoardOp({ type: 'upsert-media', item: serialized });
-            return updated;
-          }
-          return i;
-        })
-      );
-    } else if (type === 'line') {
-      setLines((prev) =>
-        prev.map((l) => {
-          if (l.id === id) {
-            const updated = { ...l, x: newX, y: newY };
-            sendBoardOp({ type: 'upsert-line', item: updated });
-            return updated;
-          }
-          return l;
-        })
-      );
-    }
-    setShouldSaveHistory(true);
-  };
-
-  const handleTransformEnd = (e: any, id: string, type: 'shape' | 'text' | 'image' | 'line') => {
-    e.cancelBubble = true;
-    if (!effectiveCanWrite) return;
-    const node = e.target;
-    const scaleX = node.scaleX();
-    const scaleY = node.scaleY();
-
-    node.scaleX(1);
-    node.scaleY(1);
-
-    if (type === 'shape') {
-      setShapes((prev) =>
-        prev.map((s) => {
-          if (s.id === id) {
-            let updated = { ...s, x: node.x(), y: node.y() };
-            if (s.type === 'rectangle' || s.type === 'circle' || s.type === 'ellipse') {
-              updated = {
-                ...s,
-                x: node.x(),
-                y: node.y(),
-                width: Math.max(5, (s.width || 0) * scaleX),
-                height: Math.max(5, (s.height || 0) * scaleY),
-              };
-            } else if (s.type === 'line' && s.points) {
-              updated = {
-                ...s,
-                x: node.x(),
-                y: node.y(),
-                points: s.points.map((p, idx) => (idx % 2 === 0 ? p * scaleX : p * scaleY)),
-              };
+      if (type === 'shape') {
+        setShapes((prev) =>
+          prev.map((s) => {
+            if (s.id === id) {
+              const updated = { ...s, x: newX, y: newY };
+              sendBoardOp({ type: 'upsert-shape', item: updated });
+              return updated;
             }
-            sendBoardOp({ type: 'upsert-shape', item: updated });
-            return updated;
-          }
-          return s;
-        })
-      );
-    } else if (type === 'text') {
-      setTexts((prev) =>
-        prev.map((t) => {
-          if (t.id === id) {
-            const updated = {
-              ...t,
-              x: node.x(),
-              y: node.y(),
-              fontSize: Math.max(8, t.fontSize * scaleX),
-            };
-            sendBoardOp({ type: 'upsert-text', item: updated });
-            return updated;
-          }
-          return t;
-        })
-      );
-    } else if (type === 'image') {
-      setImages((prev) =>
-        prev.map((i) => {
-          if (i.id === id) {
-            const updated = {
-              ...i,
-              x: node.x(),
-              y: node.y(),
-              width: Math.max(24, i.width * scaleX),
-              height: Math.max(24, i.height * scaleY),
-            };
-            const serialized = serializeMediaItem(updated);
-            if (serialized) sendBoardOp({ type: 'upsert-media', item: serialized });
-            return updated;
-          }
-          return i;
-        })
-      );
-    } else if (type === 'line') {
-      setLines((prev) =>
-        prev.map((l) => {
-          if (l.id === id) {
-            const newPoints = l.points.map((p, i) => (i % 2 === 0 ? p * scaleX : p * scaleY));
-            const updated = { ...l, x: node.x(), y: node.y(), points: newPoints };
-            sendBoardOp({ type: 'upsert-line', item: updated });
-            return updated;
-          }
-          return l;
-        })
-      );
-    }
+            return s;
+          })
+        );
+      } else if (type === 'text') {
+        setTexts((prev) =>
+          prev.map((t) => {
+            if (t.id === id) {
+              const updated = { ...t, x: newX, y: newY };
+              sendBoardOp({ type: 'upsert-text', item: updated });
+              return updated;
+            }
+            return t;
+          })
+        );
+      } else if (type === 'image') {
+        setImages((prev) =>
+          prev.map((i) => {
+            if (i.id === id) {
+              const updated = { ...i, x: newX, y: newY };
+              const serialized = serializeMediaItem(updated);
+              if (serialized) sendBoardOp({ type: 'upsert-media', item: serialized });
+              return updated;
+            }
+            return i;
+          })
+        );
+      } else if (type === 'line') {
+        setLines((prev) =>
+          prev.map((l) => {
+            if (l.id === id) {
+              const updated = { ...l, x: newX, y: newY };
+              sendBoardOp({ type: 'upsert-line', item: updated });
+              return updated;
+            }
+            return l;
+          })
+        );
+      }
+      setShouldSaveHistory(true);
+    },
+    [effectiveCanWrite, sendBoardOp, serializeMediaItem]
+  );
 
-    setShouldSaveHistory(true);
-  };
+  const handleTransformEnd = useCallback(
+    (e: any, id: string, type: 'shape' | 'text' | 'image' | 'line') => {
+      e.cancelBubble = true;
+      if (!effectiveCanWrite) return;
+      const node = e.target;
+      const scaleX = node.scaleX();
+      const scaleY = node.scaleY();
+
+      node.scaleX(1);
+      node.scaleY(1);
+
+      if (type === 'shape') {
+        setShapes((prev) =>
+          prev.map((s) => {
+            if (s.id === id) {
+              let updated = { ...s, x: node.x(), y: node.y() };
+              if (s.type === 'rectangle' || s.type === 'circle' || s.type === 'ellipse') {
+                updated = {
+                  ...s,
+                  x: node.x(),
+                  y: node.y(),
+                  width: Math.max(5, (s.width || 0) * scaleX),
+                  height: Math.max(5, (s.height || 0) * scaleY),
+                };
+              } else if (s.type === 'line' && s.points) {
+                updated = {
+                  ...s,
+                  x: node.x(),
+                  y: node.y(),
+                  points: s.points.map((p, idx) => (idx % 2 === 0 ? p * scaleX : p * scaleY)),
+                };
+              }
+              sendBoardOp({ type: 'upsert-shape', item: updated });
+              return updated;
+            }
+            return s;
+          })
+        );
+      } else if (type === 'text') {
+        setTexts((prev) =>
+          prev.map((t) => {
+            if (t.id === id) {
+              const currentFontSize = t.fontSize || 20;
+              const maxScale = Math.max(scaleX, scaleY);
+              const nextFontSize = Math.max(10, Math.min(120, Math.round(currentFontSize * maxScale)));
+              const updated: TextData = {
+                ...t,
+                x: node.x(),
+                y: node.y(),
+                rotation: Math.round(node.rotation() || 0),
+                fontSize: nextFontSize,
+              };
+              sendBoardOp({ type: 'upsert-text', item: updated });
+              return updated;
+            }
+            return t;
+          })
+        );
+      } else if (type === 'image') {
+        setImages((prev) =>
+          prev.map((i) => {
+            if (i.id === id) {
+              const updated = {
+                ...i,
+                x: node.x(),
+                y: node.y(),
+                width: Math.max(24, i.width * scaleX),
+                height: Math.max(24, i.height * scaleY),
+              };
+              const serialized = serializeMediaItem(updated);
+              if (serialized) sendBoardOp({ type: 'upsert-media', item: serialized });
+              return updated;
+            }
+            return i;
+          })
+        );
+      } else if (type === 'line') {
+        setLines((prev) =>
+          prev.map((l) => {
+            if (l.id === id) {
+              const newPoints = l.points.map((p, i) => (i % 2 === 0 ? p * scaleX : p * scaleY));
+              const updated = { ...l, x: node.x(), y: node.y(), points: newPoints };
+              sendBoardOp({ type: 'upsert-line', item: updated });
+              return updated;
+            }
+            return l;
+          })
+        );
+      }
+
+      setShouldSaveHistory(true);
+    },
+    [effectiveCanWrite, sendBoardOp, serializeMediaItem]
+  );
+
+  const handleSelectItem = useCallback((id: string) => {
+    setSelectedId(id);
+  }, []);
+
+  const handleDblClickMedia = useCallback(
+    (media: MediaData) => {
+      if (media.mediaType === 'video') {
+        toggleVideoPlay(media.id);
+      } else {
+        toggleLockItem(media.id);
+      }
+    },
+    [toggleVideoPlay, toggleLockItem]
+  );
+
+  const sortedMedia = useMemo(
+    () => [...images].sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0)),
+    [images]
+  );
+
+  const sortedElements = useMemo(() => {
+    const merged: Array<
+      | { type: 'lineItem'; item: LineData }
+      | { type: 'shapeItem'; item: ShapeData }
+      | { type: 'textItem'; item: TextData }
+    > = [
+      ...lines.map((l) => ({ type: 'lineItem' as const, item: l })),
+      ...shapes.map((s) => ({ type: 'shapeItem' as const, item: s })),
+      ...texts.map((t) => ({ type: 'textItem' as const, item: t })),
+    ];
+    merged.sort((a, b) => (a.item.timestamp || 0) - (b.item.timestamp || 0));
+    return merged;
+  }, [lines, shapes, texts]);
 
   const bringToFront = (id: string) => {
     if (!effectiveCanWrite) return;
@@ -2591,6 +2858,7 @@ export default function Whiteboard() {
     if (!effectiveCanWrite) return;
     if (selectedText && !selectedText.isLocked) {
       const nextFontSize = Math.max(10, Math.min(96, nextVal));
+      setTextFontSize(nextFontSize);
       setTexts((prev) =>
         prev.map((t) => {
           if (t.id === selectedId) {
@@ -2602,6 +2870,11 @@ export default function Whiteboard() {
         })
       );
       setShouldSaveHistory(true);
+      return;
+    }
+
+    if (tool === TOOLS.TEXT) {
+      setTextFontSize(Math.max(10, Math.min(96, nextVal)));
       return;
     }
 
@@ -2909,17 +3182,23 @@ export default function Whiteboard() {
             tool === TOOLS.LINE ||
             tool === TOOLS.RECTANGLE ||
             tool === TOOLS.CIRCLE ||
+            tool === TOOLS.TEXT ||
             selectedLine ||
             selectedShape ||
             selectedText) && (
             <div className="flex items-center gap-1.5 pl-1.5 border-l border-gray-200">
+              <span className="text-[10px] text-gray-400 uppercase font-bold tracking-wider">
+                {selectedText || tool === TOOLS.TEXT ? 'Size' : 'Width'}
+              </span>
               <input
                 type="range"
-                min={selectedText ? 12 : 1}
-                max={selectedText ? 72 : 20}
+                min={selectedText || tool === TOOLS.TEXT ? 12 : 1}
+                max={selectedText || tool === TOOLS.TEXT ? 72 : 20}
                 value={
                   selectedText
                     ? Math.round(selectedText.fontSize)
+                    : tool === TOOLS.TEXT
+                    ? textFontSize
                     : selectedShape
                     ? Math.round(selectedShape.strokeWidth)
                     : selectedLine
@@ -2929,13 +3208,20 @@ export default function Whiteboard() {
                 onChange={(e) => handleStrokeOrFontSizeChange(Number(e.target.value))}
                 className="w-20 accent-blue-500"
                 title={
-                  selectedText
-                    ? `Text Size: ${Math.round(selectedText.fontSize)}px`
+                  selectedText || tool === TOOLS.TEXT
+                    ? `Text Size: ${selectedText ? Math.round(selectedText.fontSize) : textFontSize}px`
                     : `Stroke Size: ${
                         selectedShape?.strokeWidth || selectedLine?.strokeWidth || penThickness
                       }px`
                 }
               />
+              <span className="text-xs text-gray-500 font-mono w-6 text-center">
+                {selectedText
+                  ? `${Math.round(selectedText.fontSize)}`
+                  : tool === TOOLS.TEXT
+                  ? `${textFontSize}`
+                  : `${selectedShape?.strokeWidth || selectedLine?.strokeWidth || penThickness}`}
+              </span>
             </div>
           )}
       </div>
@@ -3240,14 +3526,14 @@ export default function Whiteboard() {
       )}
 
       {/* Compact Icon-Only Floating Bar for Selected Element */}
-      {effectiveCanWrite && tool === TOOLS.SELECT && selectedEntity && !textInput && (
+      {effectiveCanWrite && (tool === TOOLS.SELECT || (tool === TOOLS.TEXT && selectedText)) && selectedEntity && !textInput && (
         <div
-          className="absolute z-30 bg-white shadow-md rounded-lg p-1 border border-gray-200 flex items-center gap-0.5"
+          className="absolute z-30 bg-white shadow-lg rounded-lg p-1 border border-gray-200 flex items-center gap-1"
           style={{
             left: Math.max(
               12,
               Math.min(
-                stageSize.width - 180,
+                stageSize.width - 240,
                 (selectedEntity.x || 0) * stageScale + stagePos.x
               )
             ),
@@ -3255,19 +3541,52 @@ export default function Whiteboard() {
               60,
               Math.min(
                 stageSize.height - 48,
-                (selectedEntity.y || 0) * stageScale + stagePos.y - 38
+                (selectedEntity.y || 0) * stageScale + stagePos.y - 44
               )
             ),
           }}
         >
           {selectedText && !selectedText.isLocked && (
-            <button
-              onClick={() => startEditingText(selectedText)}
-              className="p-1.5 rounded hover:bg-blue-50 text-blue-600"
-              title="Edit Text (Double-Click)"
-            >
-              <Edit3 size={14} />
-            </button>
+            <>
+              <button
+                onClick={() => startEditingText(selectedText)}
+                className="flex items-center gap-1 px-2 py-1 rounded bg-blue-50 hover:bg-blue-100 text-blue-700 text-xs font-semibold"
+                title="Edit Text (or Double-Click / Enter)"
+              >
+                <Edit3 size={13} />
+                <span>Edit</span>
+              </button>
+              <button
+                onClick={() => toggleTextBold(selectedText.id)}
+                className={`px-2 py-1 rounded text-xs font-bold transition-colors ${
+                  selectedText.fontStyle === 'bold'
+                    ? 'bg-blue-600 text-white'
+                    : 'hover:bg-gray-100 text-gray-700'
+                }`}
+                title="Bold (Ctrl+B)"
+              >
+                B
+              </button>
+              <div className="flex items-center gap-0.5 border-l border-r border-gray-200 px-1">
+                <button
+                  onClick={() => handleStrokeOrFontSizeChange(Math.max(10, selectedText.fontSize - 4))}
+                  className="px-1.5 py-0.5 text-xs text-gray-600 hover:bg-gray-100 rounded font-bold"
+                  title="Decrease font size"
+                >
+                  -
+                </button>
+                <span className="text-[11px] font-mono font-semibold text-gray-700 min-w-[28px] text-center">
+                  {Math.round(selectedText.fontSize)}px
+                </span>
+                <button
+                  onClick={() => handleStrokeOrFontSizeChange(Math.min(96, selectedText.fontSize + 4))}
+                  className="px-1.5 py-0.5 text-xs text-gray-600 hover:bg-gray-100 rounded font-bold"
+                  title="Increase font size"
+                >
+                  +
+                </button>
+              </div>
+            </>
           )}
 
           {selectedMedia?.mediaType === 'video' && (
@@ -3288,6 +3607,14 @@ export default function Whiteboard() {
               </button>
             </>
           )}
+
+          <button
+            onClick={duplicateSelected}
+            className="p-1.5 rounded hover:bg-gray-100 text-gray-700"
+            title="Duplicate (Ctrl+D)"
+          >
+            <Copy size={14} />
+          </button>
 
           <button
             onClick={() => toggleLockItem(selectedEntity.id)}
@@ -3322,10 +3649,16 @@ export default function Whiteboard() {
       {/* Canvas Container */}
       <div
         className={`flex-1 w-full h-full relative touch-none ${
-          tool === TOOLS.PAN && !isPageLocked
-            ? 'cursor-grab active:cursor-grabbing'
-            : !effectiveCanWrite
+          !effectiveCanWrite
             ? 'cursor-default'
+            : tool === TOOLS.PAN
+            ? !isPageLocked
+              ? 'cursor-grab active:cursor-grabbing'
+              : 'cursor-default'
+            : tool === TOOLS.SELECT
+            ? 'cursor-default'
+            : tool === TOOLS.TEXT
+            ? 'cursor-text'
             : 'cursor-crosshair'
         }`}
         ref={containerRef}
@@ -3343,6 +3676,7 @@ export default function Whiteboard() {
             if (e.target === e.target.getStage()) {
               const clamped = clampStagePos({ x: e.target.x(), y: e.target.y() });
               e.target.position(clamped);
+              stageTransformRef.current = { x: clamped.x, y: clamped.y, scale: stageScale };
             }
           }}
           onDragEnd={(e) => {
@@ -3388,6 +3722,36 @@ export default function Whiteboard() {
           onPointerMove={handleMouseMove}
           onPointerUp={handleMouseUp}
           onPointerLeave={handleMouseLeave}
+          onDblClick={(e) => {
+            if (!effectiveCanWrite) return;
+            const stage = stageRef.current;
+            if (!stage) return;
+            const pos = getStagePointerPos(stage);
+            if (!pos) return;
+            const hitText = texts.find((t) => {
+              const w = (t.text.length * (t.fontSize || 20) * 0.6) + 30;
+              const h = ((t.fontSize || 20) * 1.5) + 20;
+              return pos.x >= t.x - 10 && pos.x <= t.x + w && pos.y >= t.y - 10 && pos.y <= t.y + h;
+            });
+            if (hitText && !hitText.isLocked) {
+              startEditingText(hitText);
+            }
+          }}
+          onDblTap={(e) => {
+            if (!effectiveCanWrite) return;
+            const stage = stageRef.current;
+            if (!stage) return;
+            const pos = getStagePointerPos(stage);
+            if (!pos) return;
+            const hitText = texts.find((t) => {
+              const w = (t.text.length * (t.fontSize || 20) * 0.6) + 30;
+              const h = ((t.fontSize || 20) * 1.5) + 20;
+              return pos.x >= t.x - 10 && pos.x <= t.x + w && pos.y >= t.y - 10 && pos.y <= t.y + h;
+            });
+            if (hitText && !hitText.isLocked) {
+              startEditingText(hitText);
+            }
+          }}
           ref={stageRef}
         >
           {/* Layer 1: Static Bounded Page Background & Section Dividers */}
@@ -3399,9 +3763,9 @@ export default function Whiteboard() {
               width={pageWidth}
               height={pageHeight}
               fill="#ffffff"
-              shadowColor="rgba(15, 23, 42, 0.18)"
-              shadowBlur={16}
-              shadowOffset={{ x: 0, y: 4 }}
+              stroke="#cbd5e1"
+              strokeWidth={1}
+              perfectDrawEnabled={false}
             />
             {Array.from({ length: pageCols - 1 }).map((_, idx) => {
               const x = (idx + 1) * baseViewport.width;
@@ -3413,6 +3777,7 @@ export default function Whiteboard() {
                   stroke="#cbd5e1"
                   strokeWidth={1.5}
                   dash={[8, 8]}
+                  perfectDrawEnabled={false}
                   listening={false}
                 />
               );
@@ -3427,6 +3792,7 @@ export default function Whiteboard() {
                   stroke="#cbd5e1"
                   strokeWidth={1.5}
                   dash={[8, 8]}
+                  perfectDrawEnabled={false}
                   listening={false}
                 />
               );
@@ -3441,68 +3807,27 @@ export default function Whiteboard() {
             clipWidth={pageWidth}
             clipHeight={pageHeight}
           >
-            {[...images]
-              .sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0))
-              .map((media) => {
-                const isSelected = selectedId === media.id;
-                const canInteract = effectiveCanWrite && tool === TOOLS.SELECT && !media.isPermanent;
-                const canDrag = canInteract && !media.isLocked && isSelected;
+            {sortedMedia.map((media) => {
+              const isSelected = selectedId === media.id;
+              const canInteract = effectiveCanWrite && tool === TOOLS.SELECT && !media.isPermanent;
+              const canDrag = canInteract && !media.isLocked && isSelected;
 
-                return (
-                  <KonvaImage
-                    key={media.id}
-                    id={media.id}
-                    image={media.element}
-                    x={media.x}
-                    y={media.y}
-                    width={media.width}
-                    height={media.height}
-                    listening={canInteract}
-                    draggable={canDrag}
-                    dragDistance={6}
-                    dragBoundFunc={(pos) => {
-                      const localX = Math.max(
-                        0,
-                        Math.min(pageWidth - media.width, (pos.x - stagePos.x) / stageScale)
-                      );
-                      const localY = Math.max(
-                        0,
-                        Math.min(pageHeight - media.height, (pos.y - stagePos.y) / stageScale)
-                      );
-                      return {
-                        x: localX * stageScale + stagePos.x,
-                        y: localY * stageScale + stagePos.y,
-                      };
-                    }}
-                    onClick={(e) => {
-                      if (canInteract) {
-                        e.cancelBubble = true;
-                        setSelectedId(media.id);
-                      }
-                    }}
-                    onTap={(e) => {
-                      if (canInteract) {
-                        e.cancelBubble = true;
-                        setSelectedId(media.id);
-                      }
-                    }}
-                    onDblClick={(e) => {
-                      if (!canInteract) return;
-                      e.cancelBubble = true;
-                      if (media.mediaType === 'video') {
-                        toggleVideoPlay(media.id);
-                      } else {
-                        toggleLockItem(media.id);
-                      }
-                    }}
-                    onDragStart={(e) => {
-                      e.cancelBubble = true;
-                    }}
-                    onDragEnd={(e) => handleDragEnd(e, media.id, 'image')}
-                    onTransformEnd={(e) => handleTransformEnd(e, media.id, 'image')}
-                  />
-                );
-              })}
+              return (
+                <MemoMediaItem
+                  key={media.id}
+                  media={media}
+                  canInteract={canInteract}
+                  canDrag={canDrag}
+                  pageWidth={pageWidth}
+                  pageHeight={pageHeight}
+                  stageTransformRef={stageTransformRef}
+                  onSelect={handleSelectItem}
+                  onDblClickMedia={handleDblClickMedia}
+                  onDragEnd={handleDragEnd}
+                  onTransformEnd={handleTransformEnd}
+                />
+              );
+            })}
             <Transformer
               ref={mediaTransformerRef}
               rotateEnabled={false}
@@ -3514,378 +3839,93 @@ export default function Whiteboard() {
             />
           </Layer>
 
-          {/* Layer 3: Ink, Shapes, Text, and Remote Participant Cursors */}
+          {/* Layer 3: Committed Ink, Shapes, Text & Live Eraser */}
           <Layer
+            ref={layer3Ref}
             clipX={0}
             clipY={0}
             clipWidth={pageWidth}
             clipHeight={pageHeight}
           >
-            {[
-              ...lines.map((l) => ({ type: 'lineItem', item: l as any })),
-              ...shapes.map((s) => ({ type: 'shapeItem', item: s as any })),
-              ...texts.map((t) => ({ type: 'textItem', item: t as any })),
-            ]
-              .sort((a, b) => (a.item.timestamp || 0) - (b.item.timestamp || 0))
-              .map((el) => {
-                const canSelect = effectiveCanWrite && tool === TOOLS.SELECT;
-                const canListen =
-                  effectiveCanWrite &&
-                  (tool === TOOLS.SELECT ||
-                    tool === TOOLS.ERASER ||
-                    (el.type === 'textItem' && tool === TOOLS.TEXT));
-                const canDrag = canSelect && !el.item.isLocked;
+            {sortedElements.map((el) => {
+              const canSelect =
+                effectiveCanWrite &&
+                (tool === TOOLS.SELECT || (tool === TOOLS.TEXT && el.type === 'textItem'));
+              const canListen =
+                effectiveCanWrite &&
+                (tool === TOOLS.SELECT ||
+                  tool === TOOLS.ERASER ||
+                  (el.type === 'textItem' && tool === TOOLS.TEXT));
+              const canDrag =
+                (canSelect || (tool === TOOLS.TEXT && el.type === 'textItem')) &&
+                !el.item.isLocked;
 
-                if (el.type === 'lineItem') {
-                  return (
-                    <Line
-                      key={el.item.id}
-                      id={el.item.id}
-                      x={el.item.x || 0}
-                      y={el.item.y || 0}
-                      points={el.item.points}
-                      stroke={el.item.color}
-                      strokeWidth={el.item.strokeWidth}
-                      hitStrokeWidth={Math.max(20, el.item.strokeWidth)}
-                      tension={0.5}
-                      lineCap="round"
-                      lineJoin="round"
-                      opacity={el.item.tool === 'marker' ? 0.5 : 1}
-                      globalCompositeOperation={
-                        el.item.tool === 'eraser' ? 'destination-out' : 'source-over'
-                      }
-                      listening={el.item.tool === 'eraser' ? false : canListen}
-                      draggable={canDrag}
-                      dragDistance={3}
-                      onMouseDown={(e) => {
-                        if (canSelect) {
-                          e.cancelBubble = true;
-                          setSelectedId(el.item.id);
-                        }
-                      }}
-                      onClick={(e) => {
-                        if (canSelect) {
-                          e.cancelBubble = true;
-                          setSelectedId(el.item.id);
-                        }
-                      }}
-                      onTap={(e) => {
-                        if (canSelect) {
-                          e.cancelBubble = true;
-                          setSelectedId(el.item.id);
-                        }
-                      }}
-                      onDragStart={(e) => {
-                        e.cancelBubble = true;
-                        if (canSelect) setSelectedId(el.item.id);
-                      }}
-                      onDragEnd={(e) => handleDragEnd(e, el.item.id, 'line')}
-                      onTransformEnd={(e) => handleTransformEnd(e, el.item.id, 'line')}
-                    />
-                  );
-                }
-                if (el.type === 'shapeItem') {
-                  if (el.item.type === 'line') {
-                    return (
-                      <Line
-                        key={el.item.id}
-                        id={el.item.id}
-                        x={el.item.x || 0}
-                        y={el.item.y || 0}
-                        points={el.item.points || []}
-                        stroke={el.item.color}
-                        strokeWidth={el.item.strokeWidth}
-                        hitStrokeWidth={Math.max(20, el.item.strokeWidth)}
-                        lineCap="round"
-                        lineJoin="round"
-                        listening={canListen}
-                        draggable={canDrag}
-                        dragDistance={3}
-                        onMouseDown={(e) => {
-                          if (canSelect) {
-                            e.cancelBubble = true;
-                            setSelectedId(el.item.id);
-                          }
-                        }}
-                        onClick={(e) => {
-                          if (canSelect) {
-                            e.cancelBubble = true;
-                            setSelectedId(el.item.id);
-                          }
-                        }}
-                        onTap={(e) => {
-                          if (canSelect) {
-                            e.cancelBubble = true;
-                            setSelectedId(el.item.id);
-                          }
-                        }}
-                        onDragStart={(e) => {
-                          e.cancelBubble = true;
-                          if (canSelect) setSelectedId(el.item.id);
-                        }}
-                        onDragEnd={(e) => handleDragEnd(e, el.item.id, 'shape')}
-                        onTransformEnd={(e) => handleTransformEnd(e, el.item.id, 'shape')}
-                      />
-                    );
-                  } else if (el.item.type === 'circle') {
-                    return (
-                      <KonvaCircle
-                        key={el.item.id}
-                        id={el.item.id}
-                        x={el.item.x}
-                        y={el.item.y}
-                        radius={(el.item.width || 0) / 2}
-                        fill="rgba(0,0,0,0.001)"
-                        stroke={el.item.color}
-                        strokeWidth={el.item.strokeWidth}
-                        hitStrokeWidth={20}
-                        listening={canListen}
-                        draggable={canDrag}
-                        dragDistance={3}
-                        onMouseDown={(e) => {
-                          if (canSelect) {
-                            e.cancelBubble = true;
-                            setSelectedId(el.item.id);
-                          }
-                        }}
-                        onClick={(e) => {
-                          if (canSelect) {
-                            e.cancelBubble = true;
-                            setSelectedId(el.item.id);
-                          }
-                        }}
-                        onTap={(e) => {
-                          if (canSelect) {
-                            e.cancelBubble = true;
-                            setSelectedId(el.item.id);
-                          }
-                        }}
-                        onDragStart={(e) => {
-                          e.cancelBubble = true;
-                          if (canSelect) setSelectedId(el.item.id);
-                        }}
-                        onDragEnd={(e) => handleDragEnd(e, el.item.id, 'shape')}
-                        onTransformEnd={(e) => handleTransformEnd(e, el.item.id, 'shape')}
-                      />
-                    );
-                  } else if (el.item.type === 'ellipse') {
-                    return (
-                      <KonvaEllipse
-                        key={el.item.id}
-                        id={el.item.id}
-                        x={el.item.x}
-                        y={el.item.y}
-                        radiusX={(el.item.width || 0) / 2}
-                        radiusY={(el.item.height || 0) / 2}
-                        fill="rgba(0,0,0,0.001)"
-                        stroke={el.item.color}
-                        strokeWidth={el.item.strokeWidth}
-                        hitStrokeWidth={20}
-                        listening={canListen}
-                        draggable={canDrag}
-                        dragDistance={3}
-                        onMouseDown={(e) => {
-                          if (canSelect) {
-                            e.cancelBubble = true;
-                            setSelectedId(el.item.id);
-                          }
-                        }}
-                        onClick={(e) => {
-                          if (canSelect) {
-                            e.cancelBubble = true;
-                            setSelectedId(el.item.id);
-                          }
-                        }}
-                        onTap={(e) => {
-                          if (canSelect) {
-                            e.cancelBubble = true;
-                            setSelectedId(el.item.id);
-                          }
-                        }}
-                        onDragStart={(e) => {
-                          e.cancelBubble = true;
-                          if (canSelect) setSelectedId(el.item.id);
-                        }}
-                        onDragEnd={(e) => handleDragEnd(e, el.item.id, 'shape')}
-                        onTransformEnd={(e) => handleTransformEnd(e, el.item.id, 'shape')}
-                      />
-                    );
-                  } else if (el.item.type === 'rectangle') {
-                    const sides = el.item.sides || 4;
-                    if (sides !== 4) {
-                      const getPolygonPoints = (sidesCount: number, w: number, h: number) => {
-                        const pts = [];
-                        const rx = Math.abs(w) / 2;
-                        const ry = Math.abs(h) / 2;
-                        const cx = w / 2;
-                        const cy = h / 2;
-                        for (let i = 0; i < sidesCount; i++) {
-                          const angle = (i * 2 * Math.PI) / sidesCount - Math.PI / 2;
-                          pts.push(cx + rx * Math.cos(angle));
-                          pts.push(cy + ry * Math.sin(angle));
-                        }
-                        return pts;
-                      };
-                      return (
-                        <Line
-                          key={el.item.id}
-                          id={el.item.id}
-                          x={el.item.x}
-                          y={el.item.y}
-                          points={getPolygonPoints(sides, el.item.width || 0, el.item.height || 0)}
-                          closed={true}
-                          fill="rgba(0,0,0,0.001)"
-                          stroke={el.item.color}
-                          strokeWidth={el.item.strokeWidth}
-                          hitStrokeWidth={20}
-                          listening={canListen}
-                          draggable={canDrag}
-                          dragDistance={3}
-                          onMouseDown={(e) => {
-                            if (canSelect) {
-                              e.cancelBubble = true;
-                              setSelectedId(el.item.id);
-                            }
-                          }}
-                          onClick={(e) => {
-                            if (canSelect) {
-                              e.cancelBubble = true;
-                              setSelectedId(el.item.id);
-                            }
-                          }}
-                          onTap={(e) => {
-                            if (canSelect) {
-                              e.cancelBubble = true;
-                              setSelectedId(el.item.id);
-                            }
-                          }}
-                          onDragStart={(e) => {
-                            e.cancelBubble = true;
-                            if (canSelect) setSelectedId(el.item.id);
-                          }}
-                          onDragEnd={(e) => handleDragEnd(e, el.item.id, 'shape')}
-                          onTransformEnd={(e) => handleTransformEnd(e, el.item.id, 'shape')}
-                        />
-                      );
-                    }
+              if (el.type === 'lineItem') {
+                return (
+                  <MemoLineItem
+                    key={el.item.id}
+                    item={el.item}
+                    canSelect={canSelect}
+                    canListen={canListen}
+                    canDrag={canDrag}
+                    onSelect={handleSelectItem}
+                    onDragEnd={handleDragEnd}
+                    onTransformEnd={handleTransformEnd}
+                  />
+                );
+              }
+              if (el.type === 'shapeItem') {
+                return (
+                  <MemoShapeItem
+                    key={el.item.id}
+                    item={el.item}
+                    canSelect={canSelect}
+                    canListen={canListen}
+                    canDrag={canDrag}
+                    onSelect={handleSelectItem}
+                    onDragEnd={handleDragEnd}
+                    onTransformEnd={handleTransformEnd}
+                  />
+                );
+              }
+              if (el.type === 'textItem') {
+                return (
+                  <MemoTextItem
+                    key={el.item.id}
+                    item={el.item}
+                    isHidden={textInput?.id === el.item.id}
+                    canSelect={canSelect}
+                    canListen={canListen}
+                    canDrag={canDrag}
+                    isTextTool={tool === TOOLS.TEXT}
+                    effectiveCanWrite={effectiveCanWrite}
+                    onSelect={handleSelectItem}
+                    onEditText={startEditingText}
+                    onDragEnd={handleDragEnd}
+                    onTransformEnd={handleTransformEnd}
+                  />
+                );
+              }
+              return null;
+            })}
 
-                    return (
-                      <Rect
-                        key={el.item.id}
-                        id={el.item.id}
-                        x={el.item.x}
-                        y={el.item.y}
-                        width={el.item.width || 0}
-                        height={el.item.height || 0}
-                        fill="rgba(0,0,0,0.001)"
-                        stroke={el.item.color}
-                        strokeWidth={el.item.strokeWidth}
-                        hitStrokeWidth={20}
-                        listening={canListen}
-                        draggable={canDrag}
-                        dragDistance={3}
-                        onMouseDown={(e) => {
-                          if (canSelect) {
-                            e.cancelBubble = true;
-                            setSelectedId(el.item.id);
-                          }
-                        }}
-                        onClick={(e) => {
-                          if (canSelect) {
-                            e.cancelBubble = true;
-                            setSelectedId(el.item.id);
-                          }
-                        }}
-                        onTap={(e) => {
-                          if (canSelect) {
-                            e.cancelBubble = true;
-                            setSelectedId(el.item.id);
-                          }
-                        }}
-                        onDragStart={(e) => {
-                          e.cancelBubble = true;
-                          if (canSelect) setSelectedId(el.item.id);
-                        }}
-                        onDragEnd={(e) => handleDragEnd(e, el.item.id, 'shape')}
-                        onTransformEnd={(e) => handleTransformEnd(e, el.item.id, 'shape')}
-                      />
-                    );
-                  } else if (el.item.type === 'area_eraser') {
-                    return (
-                      <Line
-                        key={el.item.id}
-                        id={el.item.id}
-                        points={el.item.points || []}
-                        fill="#ffffff"
-                        closed
-                        listening={false}
-                        globalCompositeOperation="destination-out"
-                      />
-                    );
-                  }
-                }
-                if (el.type === 'textItem') {
-                  return (
-                    <KonvaText
-                      key={el.item.id}
-                      id={el.item.id}
-                      x={el.item.x}
-                      y={el.item.y}
-                      text={el.item.text}
-                      fontSize={el.item.fontSize}
-                      fill={el.item.color}
-                      fontFamily="Plus Jakarta Sans, sans-serif"
-                      visible={textInput?.id !== el.item.id}
-                      listening={canListen}
-                      draggable={canDrag}
-                      dragDistance={3}
-                      onMouseDown={(e) => {
-                        if (canSelect) {
-                          e.cancelBubble = true;
-                          setSelectedId(el.item.id);
-                        }
-                      }}
-                      onClick={(e) => {
-                        if (canSelect) {
-                          e.cancelBubble = true;
-                          setSelectedId(el.item.id);
-                        } else if (effectiveCanWrite && tool === TOOLS.TEXT && !el.item.isLocked) {
-                          e.cancelBubble = true;
-                          startEditingText(el.item);
-                        }
-                      }}
-                      onTap={(e) => {
-                        if (canSelect) {
-                          e.cancelBubble = true;
-                          setSelectedId(el.item.id);
-                        } else if (effectiveCanWrite && tool === TOOLS.TEXT && !el.item.isLocked) {
-                          e.cancelBubble = true;
-                          startEditingText(el.item);
-                        }
-                      }}
-                      onDblClick={(e) => {
-                        if (effectiveCanWrite && !el.item.isLocked) {
-                          e.cancelBubble = true;
-                          startEditingText(el.item);
-                        }
-                      }}
-                      onDblTap={(e) => {
-                        if (effectiveCanWrite && !el.item.isLocked) {
-                          e.cancelBubble = true;
-                          startEditingText(el.item);
-                        }
-                      }}
-                      onDragStart={(e) => {
-                        e.cancelBubble = true;
-                        if (canSelect) setSelectedId(el.item.id);
-                      }}
-                      onDragEnd={(e) => handleDragEnd(e, el.item.id, 'text')}
-                      onTransformEnd={(e) => handleTransformEnd(e, el.item.id, 'text')}
-                    />
-                  );
-                }
-                return null;
-              })}
+            {/* Live imperative eraser stroke inside Layer 3 for real-time destination-out */}
+            <Line
+              ref={activeEraserNodeRef}
+              x={0}
+              y={0}
+              points={[]}
+              stroke="#ffffff"
+              strokeWidth={24}
+              tension={0.5}
+              lineCap="round"
+              lineJoin="round"
+              globalCompositeOperation="destination-out"
+              perfectDrawEnabled={false}
+              shadowForStrokeEnabled={false}
+              listening={false}
+              visible={false}
+            />
 
             {/* Draggable Endpoint Handles for Selected Straight Line */}
             {effectiveCanWrite &&
@@ -3971,93 +4011,105 @@ export default function Whiteboard() {
                 </>
               )}
 
-            {pointers.map((p) => (
-              <Arrow
-                key={p.id}
-                points={[p.x + 20, p.y + 20, p.x, p.y]}
-                pointerLength={10}
-                pointerWidth={10}
-                fill={p.color || '#000000'}
-                stroke={p.color || '#000000'}
-                strokeWidth={3}
-                shadowColor="black"
-                shadowBlur={2}
-                shadowOffset={{ x: 1, y: 1 }}
-                shadowOpacity={0.3}
-                onContextMenu={(e) => {
-                  e.cancelBubble = true;
-                  e.evt.preventDefault();
-                  setPointers((prev) => prev.filter((ptr) => ptr.id !== p.id));
-                }}
-              />
-            ))}
-
-            {/* Remote Participant Live Cursors */}
-            {Object.entries(remoteCursors).map(([uid, cur]) => (
-              <Group key={`cursor-${uid}`} x={cur.x} y={cur.y} listening={false}>
-                <Arrow
-                  points={[14, 14, 0, 0]}
-                  pointerLength={8}
-                  pointerWidth={8}
-                  fill={cur.color}
-                  stroke={cur.color}
-                  strokeWidth={2}
-                />
-                <Rect
-                  x={12}
-                  y={14}
-                  width={Math.max(44, cur.name.length * 7 + 12)}
-                  height={20}
-                  fill={cur.color}
-                  cornerRadius={4}
-                />
-                <KonvaText
-                  x={18}
-                  y={18}
-                  text={cur.name}
-                  fontSize={11}
-                  fontStyle="bold"
-                  fill="#ffffff"
-                  fontFamily="Plus Jakarta Sans, sans-serif"
-                />
-              </Group>
-            ))}
-
-            {currentLasso.length > 0 && (
-              <Line
-                points={currentLasso}
-                fill="rgba(239, 68, 68, 0.2)"
-                stroke="#ef4444"
-                strokeWidth={2}
-                dash={[5, 5]}
-                closed
-                listening={false}
-              />
-            )}
-
-            <Transformer ref={annotationTransformerRef} rotateEnabled={false} />
+            <Transformer
+              ref={annotationTransformerRef}
+              rotateEnabled={true}
+              keepRatio={false}
+              boundBoxFunc={(oldBox, newBox) => {
+                if (newBox.width < 12 || newBox.height < 12) return oldBox;
+                return newBox;
+              }}
+              onDblClick={(e) => {
+                e.cancelBubble = true;
+                if (selectedText && !selectedText.isLocked) {
+                  startEditingText(selectedText);
+                }
+              }}
+              onDblTap={(e) => {
+                e.cancelBubble = true;
+                if (selectedText && !selectedText.isLocked) {
+                  startEditingText(selectedText);
+                }
+              }}
+            />
           </Layer>
+
+          {/* Layer 4: Isolated Active Drawing Preview Layer (zero React re-renders during drag) */}
+          <Layer
+            ref={activeDrawLayerRef}
+            clipX={0}
+            clipY={0}
+            clipWidth={pageWidth}
+            clipHeight={pageHeight}
+            listening={false}
+          >
+            <Line
+              ref={activeStrokeNodeRef}
+              lineCap="round"
+              lineJoin="round"
+              perfectDrawEnabled={false}
+              shadowForStrokeEnabled={false}
+              listening={false}
+              visible={false}
+            />
+            <Rect
+              ref={activeRectNodeRef}
+              perfectDrawEnabled={false}
+              shadowForStrokeEnabled={false}
+              listening={false}
+              visible={false}
+            />
+            <KonvaEllipse
+              ref={activeEllipseNodeRef}
+              radiusX={0}
+              radiusY={0}
+              perfectDrawEnabled={false}
+              shadowForStrokeEnabled={false}
+              listening={false}
+              visible={false}
+            />
+          </Layer>
+
+          {/* Layer 5: Isolated Non-listening Live Participant Cursors Layer */}
+          <RemoteCursorsLayer remoteCursors={remoteCursors} />
         </Stage>
 
         {textInput && effectiveCanWrite && (
-          <textarea
-            ref={textInputRef}
-            value={textInput.value}
-            onChange={(e) => setTextInput({ ...textInput, value: e.target.value })}
-            onBlur={handleTextSubmit}
-            onKeyDown={handleKeyDown}
+          <div
             style={{
               position: 'absolute',
               left: `${textInput.x * stageScale + stagePos.x}px`,
               top: `${textInput.y * stageScale + stagePos.y}px`,
-              color: textInput.color || color,
-              fontSize: `${(textInput.fontSize || 20) * stageScale}px`,
-              lineHeight: 1.2,
-              fontFamily: 'Plus Jakarta Sans, sans-serif',
+              zIndex: 60,
             }}
-            className="bg-white/95 backdrop-blur-sm border-2 border-blue-500 rounded px-2 py-1 shadow-lg outline-none resize min-w-[150px] min-h-[40px] z-30"
-            placeholder="Type here..."
-          />
+            className="flex flex-col gap-1 items-start"
+            onClick={(e) => e.stopPropagation()}
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <textarea
+              ref={textInputRef}
+              value={textInput.value}
+              onChange={(e) => setTextInput({ ...textInput, value: e.target.value })}
+              onBlur={handleTextSubmit}
+              onKeyDown={handleTextAreaKeyDown}
+              style={{
+                color: textInput.color || color,
+                fontSize: `${(textInput.fontSize || textFontSize || 20) * stageScale}px`,
+                fontWeight: textInput.fontStyle === 'bold' ? 'bold' : 'normal',
+                lineHeight: 1.25,
+                fontFamily: 'Plus Jakarta Sans, sans-serif',
+              }}
+              className="bg-white/95 backdrop-blur-sm border-2 border-blue-500 rounded px-2.5 py-1.5 shadow-2xl outline-none resize min-w-[160px] min-h-[44px]"
+              placeholder="Type here..."
+            />
+            <div className="flex items-center gap-1.5 bg-slate-900/90 backdrop-blur text-white text-[11px] px-2.5 py-1 rounded shadow pointer-events-none">
+              <span>Enter to save</span>
+              <span className="opacity-40">•</span>
+              <span>Shift+Enter for newline</span>
+              <span className="opacity-40">•</span>
+              <span>Esc to cancel</span>
+            </div>
+          </div>
         )}
       </div>
 
