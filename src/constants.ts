@@ -15,6 +15,7 @@ export const TOOLS = {
   AREA_ERASER: 'area_eraser',
   TEXT: 'text',
   LINE: 'line',
+  QUICK_ARROW: 'quick_arrow',
   CIRCLE: 'circle',
   RECTANGLE: 'rectangle',
   PAN: 'pan',

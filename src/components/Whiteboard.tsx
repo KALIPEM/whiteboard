@@ -6,6 +6,7 @@ import {
   Rect,
   Circle as KonvaCircle,
   Ellipse as KonvaEllipse,
+  Arrow as KonvaArrow,
   Transformer,
 } from 'react-konva';
 import {
@@ -74,6 +75,7 @@ import {
   Shield,
   Edit3,
   Eye,
+  ArrowUpRight,
 } from 'lucide-react';
 
 interface ParticipantInfo {
@@ -234,6 +236,8 @@ export default function Whiteboard() {
   const effectiveCanWrite = !roomCode || isHost || (canWrite && !allGuestsLocked);
 
   const isDrawing = useRef(false);
+  const eraserDidDragRef = useRef(false);
+  const eraserHitQuickArrowIdRef = useRef<string | null>(null);
 
   const stageRef = useRef<any>(null);
   const mediaLayerRef = useRef<any>(null);
@@ -243,6 +247,7 @@ export default function Whiteboard() {
   const activeEraserNodeRef = useRef<any>(null);
   const activeRectNodeRef = useRef<any>(null);
   const activeEllipseNodeRef = useRef<any>(null);
+  const activeArrowNodeRef = useRef<any>(null);
   const mediaTransformerRef = useRef<any>(null);
   const annotationTransformerRef = useRef<any>(null);
   const stageTransformRef = useRef<{ x: number; y: number; scale: number }>({ x: 0, y: 0, scale: 1 });
@@ -327,6 +332,7 @@ export default function Whiteboard() {
       if (activeStrokeNodeRef.current) activeStrokeNodeRef.current.visible(false);
       if (activeRectNodeRef.current) activeRectNodeRef.current.visible(false);
       if (activeEllipseNodeRef.current) activeEllipseNodeRef.current.visible(false);
+      if (activeArrowNodeRef.current) activeArrowNodeRef.current.visible(false);
       if (activeEraserNodeRef.current) activeEraserNodeRef.current.visible(false);
       activeDrawLayerRef.current?.batchDraw();
       layer3Ref.current?.batchDraw();
@@ -1597,6 +1603,7 @@ export default function Whiteboard() {
         else if (key === 'r') setTool(TOOLS.AREA_ERASER);
         else if (key === 't') setTool(TOOLS.TEXT);
         else if (key === 'l') setTool(TOOLS.LINE);
+        else if (key === 'q') setTool(TOOLS.QUICK_ARROW);
         else if (key === 'a') setTool(TOOLS.RECTANGLE);
         else if (key === 'c' || key === 's') setTool(TOOLS.CIRCLE);
       }
@@ -1838,7 +1845,7 @@ export default function Whiteboard() {
 
     const id = uuidv4();
     activeDrawingIdRef.current = id;
-    let strokeWidth = tool === TOOLS.PEN ? penThickness : 2;
+    let strokeWidth = tool === TOOLS.PEN || tool === TOOLS.QUICK_ARROW ? penThickness : 2;
     if (tool === TOOLS.MARKER) strokeWidth = 12;
     if (tool === TOOLS.ERASER) strokeWidth = 24;
 
@@ -1867,6 +1874,44 @@ export default function Whiteboard() {
         strokeNode.tension(0);
         strokeNode.closed(false);
         strokeNode.visible(true);
+        activeDrawLayerRef.current?.batchDraw();
+      }
+    } else if (tool === TOOLS.QUICK_ARROW) {
+      // Remove any existing quick arrow created by this user as soon as a new one begins
+      const previousQuickArrowIds = shapes
+        .filter((s) => s.type === 'quick_arrow' && (!s.ownerId || s.ownerId === userId))
+        .map((s) => s.id);
+      if (previousQuickArrowIds.length > 0) {
+        const removeSet = new Set(previousQuickArrowIds);
+        setShapes((prev) => prev.filter((s) => !removeSet.has(s.id)));
+        previousQuickArrowIds.forEach((oldId) => sendBoardOp({ type: 'delete-item', id: oldId }));
+      }
+
+      const arrowStrokeWidth = Math.max(2, strokeWidth);
+      const pointerSize = Math.max(10, arrowStrokeWidth * 3.5);
+      const newShape: ShapeData = {
+        id,
+        type: 'quick_arrow',
+        x: 0,
+        y: 0,
+        points: [pos.x, pos.y, pos.x, pos.y],
+        color,
+        strokeWidth: arrowStrokeWidth,
+        timestamp: Date.now(),
+        ownerId: userId,
+      };
+      activeDrawingRef.current = { kind: 'shape', item: newShape };
+      const arrowNode = activeArrowNodeRef.current;
+      if (arrowNode) {
+        arrowNode.x(0);
+        arrowNode.y(0);
+        arrowNode.points(newShape.points);
+        arrowNode.stroke(color);
+        arrowNode.fill(color);
+        arrowNode.strokeWidth(arrowStrokeWidth);
+        arrowNode.pointerLength(pointerSize);
+        arrowNode.pointerWidth(pointerSize);
+        arrowNode.visible(true);
         activeDrawLayerRef.current?.batchDraw();
       }
     } else if (tool === TOOLS.RECTANGLE) {
@@ -1939,6 +1984,22 @@ export default function Whiteboard() {
         activeDrawLayerRef.current?.batchDraw();
       }
     } else if (tool === TOOLS.ERASER) {
+      eraserDidDragRef.current = false;
+      eraserHitQuickArrowIdRef.current = null;
+      const ptr = stage.getPointerPosition();
+      if (ptr) {
+        const hitShape = stage.getIntersection(ptr);
+        const hitId = hitShape?.id?.();
+        if (hitId) {
+          const hitQuickArrow = shapes.find(
+            (s) => s.id === hitId && s.type === 'quick_arrow' && !s.isLocked
+          );
+          if (hitQuickArrow) {
+            eraserHitQuickArrowIdRef.current = hitQuickArrow.id;
+          }
+        }
+      }
+
       const newLine: LineData = {
         id,
         tool,
@@ -1954,7 +2015,7 @@ export default function Whiteboard() {
       if (eraserNode) {
         eraserNode.points(newLine.points);
         eraserNode.strokeWidth(strokeWidth);
-        eraserNode.visible(true);
+        eraserNode.visible(!eraserHitQuickArrowIdRef.current);
         layer3Ref.current?.batchDraw();
       }
     } else {
@@ -2069,6 +2130,12 @@ export default function Whiteboard() {
           activeDrawLayerRef.current?.batchDraw();
         }
         sendBoardOp({ type: 'upsert-shape', item: shape }, true);
+      } else if (shape.type === 'quick_arrow' && shape.points) {
+        shape.points = [shape.points[0], shape.points[1], pos.x, pos.y];
+        if (activeArrowNodeRef.current) {
+          activeArrowNodeRef.current.points(shape.points);
+          activeDrawLayerRef.current?.batchDraw();
+        }
       } else if (shape.type === 'ellipse') {
         let width = Math.abs(pos.x - shape.x) * 2;
         let height = Math.abs(pos.y - shape.y) * 2;
@@ -2122,7 +2189,31 @@ export default function Whiteboard() {
 
     pts.push(pos.x, pos.y);
     if (active.kind === 'eraser') {
+      eraserDidDragRef.current = true;
+      if (eraserHitQuickArrowIdRef.current) {
+        const hitArrowId = eraserHitQuickArrowIdRef.current;
+        eraserHitQuickArrowIdRef.current = null;
+        setShapes((prev) => prev.filter((s) => s.id !== hitArrowId));
+        sendBoardOp({ type: 'delete-item', id: hitArrowId });
+        setShouldSaveHistory(true);
+      }
+      const ptr = stage.getPointerPosition();
+      if (ptr) {
+        const hitShape = stage.getIntersection(ptr);
+        const hitId = hitShape?.id?.();
+        if (hitId) {
+          const hitQuickArrow = shapes.find(
+            (s) => s.id === hitId && s.type === 'quick_arrow' && !s.isLocked
+          );
+          if (hitQuickArrow) {
+            setShapes((prev) => prev.filter((s) => s.id !== hitQuickArrow.id));
+            sendBoardOp({ type: 'delete-item', id: hitQuickArrow.id });
+            setShouldSaveHistory(true);
+          }
+        }
+      }
       if (activeEraserNodeRef.current) {
+        activeEraserNodeRef.current.visible(true);
         activeEraserNodeRef.current.points(pts);
         layer3Ref.current?.batchDraw();
       }
@@ -2144,6 +2235,7 @@ export default function Whiteboard() {
     if (activeStrokeNodeRef.current) activeStrokeNodeRef.current.visible(false);
     if (activeRectNodeRef.current) activeRectNodeRef.current.visible(false);
     if (activeEllipseNodeRef.current) activeEllipseNodeRef.current.visible(false);
+    if (activeArrowNodeRef.current) activeArrowNodeRef.current.visible(false);
     activeDrawLayerRef.current?.batchDraw();
 
     if (activeEraserNodeRef.current) {
@@ -2188,6 +2280,31 @@ export default function Whiteboard() {
           width: Math.abs(w),
           height: Math.abs(h),
         };
+      } else if (s.type === 'quick_arrow' && s.points) {
+        let [x1, y1, x2, y2] = s.points;
+        if (Math.hypot(x2 - x1, y2 - y1) < 6) {
+          // Single-click quick arrow: place a crisp default pointer arrow pointing to the click location
+          x1 = x2 >= 48 ? x2 - 38 : x2 + 38;
+          y1 = y2 >= 48 ? y2 - 38 : y2 + 38;
+        }
+        const minX = Math.min(x1, x2);
+        const minY = Math.min(y1, y2);
+        finalized = {
+          ...s,
+          x: minX,
+          y: minY,
+          points: [x1 - minX, y1 - minY, x2 - minX, y2 - minY],
+          ownerId: userId,
+        };
+        setShapes((prev) => [
+          ...prev.filter(
+            (item) => !(item.type === 'quick_arrow' && (!item.ownerId || item.ownerId === userId))
+          ),
+          finalized,
+        ]);
+        sendBoardOp({ type: 'upsert-shape', item: finalized });
+        setShouldSaveHistory(true);
+        return;
       } else if (s.type === 'line' && s.points) {
         const xs = s.points.filter((_, i) => i % 2 === 0);
         const ys = s.points.filter((_, i) => i % 2 === 1);
@@ -2205,6 +2322,21 @@ export default function Whiteboard() {
       setShouldSaveHistory(true);
       return;
     }
+
+    // If user clicked directly on a quick arrow with the Eraser (without dragging), erase the arrow cleanly
+    if (
+      active.kind === 'eraser' &&
+      !eraserDidDragRef.current &&
+      eraserHitQuickArrowIdRef.current
+    ) {
+      const targetId = eraserHitQuickArrowIdRef.current;
+      eraserHitQuickArrowIdRef.current = null;
+      setShapes((prev) => prev.filter((s) => s.id !== targetId));
+      sendBoardOp({ type: 'delete-item', id: targetId });
+      setShouldSaveHistory(true);
+      return;
+    }
+    eraserHitQuickArrowIdRef.current = null;
 
     // Finalize pen / marker / eraser line
     const l = active.item;
@@ -2577,7 +2709,7 @@ export default function Whiteboard() {
                   width: Math.max(5, (s.width || 0) * scaleX),
                   height: Math.max(5, (s.height || 0) * scaleY),
                 };
-              } else if (s.type === 'line' && s.points) {
+              } else if ((s.type === 'line' || s.type === 'quick_arrow') && s.points) {
                 updated = {
                   ...s,
                   x: node.x(),
@@ -3031,6 +3163,18 @@ export default function Whiteboard() {
             <Minus size={18} />
           </button>
           <button
+            onClick={() => effectiveCanWrite && setTool(TOOLS.QUICK_ARROW)}
+            disabled={!effectiveCanWrite}
+            className={`p-1.5 rounded-lg transition-colors disabled:opacity-30 ${
+              tool === TOOLS.QUICK_ARROW
+                ? 'bg-blue-100 text-blue-600'
+                : 'hover:bg-gray-100 text-gray-600'
+            }`}
+            title="Quick Arrow (Q) — Replaces previous arrow"
+          >
+            <ArrowUpRight size={18} />
+          </button>
+          <button
             onClick={() => effectiveCanWrite && setTool(TOOLS.RECTANGLE)}
             disabled={!effectiveCanWrite}
             className={`p-1.5 rounded-lg transition-colors disabled:opacity-30 ${
@@ -3180,6 +3324,7 @@ export default function Whiteboard() {
         {effectiveCanWrite &&
           (tool === TOOLS.PEN ||
             tool === TOOLS.LINE ||
+            tool === TOOLS.QUICK_ARROW ||
             tool === TOOLS.RECTANGLE ||
             tool === TOOLS.CIRCLE ||
             tool === TOOLS.TEXT ||
@@ -3931,7 +4076,7 @@ export default function Whiteboard() {
             {effectiveCanWrite &&
               tool === TOOLS.SELECT &&
               selectedShape &&
-              selectedShape.type === 'line' &&
+              (selectedShape.type === 'line' || selectedShape.type === 'quick_arrow') &&
               !selectedShape.isLocked &&
               selectedShape.points &&
               selectedShape.points.length >= 4 && (
@@ -4063,6 +4208,14 @@ export default function Whiteboard() {
               ref={activeEllipseNodeRef}
               radiusX={0}
               radiusY={0}
+              perfectDrawEnabled={false}
+              shadowForStrokeEnabled={false}
+              listening={false}
+              visible={false}
+            />
+            <KonvaArrow
+              ref={activeArrowNodeRef}
+              points={[0, 0, 0, 0]}
               perfectDrawEnabled={false}
               shadowForStrokeEnabled={false}
               listening={false}
@@ -4201,6 +4354,9 @@ export default function Whiteboard() {
             </p>
             <p>
               <strong>Media (PDF/Image/Video):</strong> Click once with Select (V) to show resize/lock controls, then drag. Double-click a video to play/pause.
+            </p>
+            <p>
+              <strong>Quick Arrow (Q):</strong> Click or drag to point at anything. Drawing a new arrow replaces your previous one, or erase it anytime.
             </p>
             <p>
               <strong>Polygons:</strong> Select Rectangle tool, press <strong>3–9</strong> to set sides. Hold <strong>Ctrl</strong> for regular shapes.

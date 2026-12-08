@@ -38,7 +38,7 @@ export interface TextData {
 
 export interface ShapeData {
   id: string;
-  type: 'line' | 'circle' | 'rectangle' | 'ellipse' | 'area_eraser';
+  type: 'line' | 'circle' | 'rectangle' | 'ellipse' | 'area_eraser' | 'quick_arrow';
   x: number;
   y: number;
   width?: number;
@@ -50,6 +50,7 @@ export interface ShapeData {
   strokeWidth: number;
   timestamp: number;
   isLocked?: boolean;
+  ownerId?: string;
 }
 
 export interface MediaData {
@@ -235,6 +236,32 @@ export const MemoShapeItem = React.memo(function MemoShapeItem({
         stroke={item.color}
         strokeWidth={item.strokeWidth}
         hitStrokeWidth={canListen ? Math.max(20, item.strokeWidth) : 0}
+        lineCap="round"
+        lineJoin="round"
+        perfectDrawEnabled={false}
+        shadowForStrokeEnabled={false}
+        listening={canListen}
+        draggable={canDrag}
+        dragDistance={3}
+        {...commonHandlers}
+      />
+    );
+  }
+
+  if (item.type === 'quick_arrow') {
+    const pointerSize = Math.max(10, item.strokeWidth * 3.5);
+    return (
+      <Arrow
+        id={item.id}
+        x={item.x || 0}
+        y={item.y || 0}
+        points={item.points || []}
+        stroke={item.color}
+        fill={item.color}
+        strokeWidth={item.strokeWidth}
+        pointerLength={pointerSize}
+        pointerWidth={pointerSize}
+        hitStrokeWidth={canListen ? Math.max(24, item.strokeWidth + 16) : 0}
         lineCap="round"
         lineJoin="round"
         perfectDrawEnabled={false}
